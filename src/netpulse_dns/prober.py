@@ -3,12 +3,12 @@
 TCP connect time is the duration of socket.create_connection(), not ICMP RTT,
 HTTP response time, or a measurement of backend application processing.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import socket
 from threading import Event, Lock, Thread
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Callable
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -32,6 +32,8 @@ class BackendSnapshot:
     consecutive_failures: int = 0
     consecutive_successes: int = 0
     ewma_connect_ms: float | None = None
+    measured_at: float | None = None
+    last_success_at: float | None = None
 
 
 def check_backend(backend: Backend, settings: ProbeSettings) -> ProbeMeasurement:
@@ -67,13 +69,17 @@ class ProbeMonitor:
         self,
         settings: Settings,
         checker: Callable[[Backend, ProbeSettings], ProbeMeasurement] = check_backend,
+        *, clock=monotonic, recorder=None,
     ):
         self.settings = settings
         self._checker = checker
+        self.clock = clock
+        self.recorder = recorder
         self._lock = Lock()
         self._states = {backend.id: BackendSnapshot() for backend in settings.backends}
         self._stop = Event()
         self._thread: Thread | None = None
+        self._round = 0
 
     def snapshot(self) -> dict[str, BackendSnapshot]:
         with self._lock:
@@ -81,16 +87,39 @@ class ProbeMonitor:
 
     def run_once(self) -> None:
         """One complete measurement cycle; also useful for deterministic tests."""
+        self._round += 1
         for backend in self.settings.backends:
             try:
                 measurement = self._checker(backend, self.settings.probe)
             except Exception as exc:
                 logger.exception("Unexpected probe error backend=%s", backend.id)
                 measurement = ProbeMeasurement(False, error=str(exc))
+            measured_at = self.clock()
             with self._lock:
                 previous = self._states[backend.id]
                 updated = self._transition(previous, measurement)
+                updated = replace(
+                    updated, measured_at=measured_at,
+                    last_success_at=measured_at if measurement.success else previous.last_success_at,
+                )
                 self._states[backend.id] = updated
+                if self.recorder is not None:
+                    self.recorder.emit(
+                        "probe_sample", backend=backend.id, round_id=self._round,
+                        measured_at=measured_at, last_success_at=updated.last_success_at,
+                        success=measurement.success, tcp_connect_ms=measurement.tcp_connect_ms,
+                        retained_tcp_connect_ms=updated.tcp_connect_ms,
+                        ewma_connect_ms=updated.ewma_connect_ms, status=updated.status,
+                        consecutive_failures=updated.consecutive_failures,
+                        consecutive_successes=updated.consecutive_successes,
+                        error=measurement.error or None,
+                    )
+                    if updated.status != previous.status:
+                        self.recorder.emit(
+                            "health_change", backend=backend.id, round_id=self._round,
+                            measured_at=measured_at, previous_status=previous.status,
+                            status=updated.status,
+                        )
             if updated.status != previous.status:
                 logger.info("health_change backend=%s %s->%s", backend.id, previous.status, updated.status)
             logger.info(

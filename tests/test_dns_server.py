@@ -120,3 +120,32 @@ def test_named_policies_have_independent_state_and_ttl():
             assert str(reply.rr[0].rdata) == ip
             assert reply.rr[0].ttl == ttl
     assert ask("p2.lab.test").header.rcode == RCODE.SERVFAIL
+
+
+def test_dns_event_records_answer_changes_and_servfail():
+    import io
+    import json
+    from dataclasses import replace
+    from netpulse_dns.events import EventRecorder
+    from netpulse_dns.prober import ProbeMonitor
+
+    stream = io.StringIO()
+    settings = load_settings(CONFIG)
+    responder = DNSResponder(settings, recorder=EventRecorder(stream, run_id="test"))
+    for _ in range(2):
+        responder.respond(DNSRecord.question("p1.lab.test", "A").pack(), "client")
+    responder.respond(DNSRecord.question("p1.lab.test", "AAAA").pack())
+    responder.respond(DNSRecord.question("unknown.lab.test", "A").pack())
+    failed_settings = replace(settings, policy="p2")
+    failed = DNSResponder(failed_settings, monitor=ProbeMonitor(failed_settings),
+                          recorder=responder.recorder)
+    failed.respond(DNSRecord.question("app.lab.test", "A").pack())
+    events = [json.loads(line) for line in stream.getvalue().splitlines()]
+    decisions = [e for e in events if e["event_type"] == "dns_decision"]
+    assert [e["backend"] for e in decisions] == ["A", "B", None]
+    assert [e["selection_changed"] for e in decisions] == [False, True, False]
+    assert decisions[0]["ttl"] is not None
+    assert decisions[-1]["rcode"] == "SERVFAIL"
+    assert decisions[-1]["reason"] == "no_eligible_backend"
+    assert decisions[-1]["ttl"] is None
+    assert len([e for e in events if e["event_type"] == "selection_change"]) == 1

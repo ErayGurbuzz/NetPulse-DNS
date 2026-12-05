@@ -1,13 +1,16 @@
 """Authoritative UDP A-record service for the isolated test domain."""
-from dataclasses import replace
+from contextlib import nullcontext
+from dataclasses import asdict, replace
 import logging
 import os
 import socketserver
+from threading import Lock
 from time import monotonic
 
 from dnslib import A, CLASS, DNSRecord, DNSError, QTYPE, RCODE, RR
 
 from .config import Settings, load_settings
+from .events import EventRecorder
 from .policies import SelectionContext, create_routing_policy
 from .prober import ProbeMonitor
 from .ttl import FixedTTL
@@ -18,7 +21,7 @@ logger = logging.getLogger("netpulse_dns")
 class DNSResponder:
     """Translate DNS questions into A responses using the active policy."""
 
-    def __init__(self, settings: Settings, policy=None, monitor: ProbeMonitor | None = None, *, clock=monotonic):
+    def __init__(self, settings: Settings, policy=None, monitor: ProbeMonitor | None = None, *, clock=monotonic, recorder=None):
         self.settings = settings
         self.routes = {route.name: route for route in settings.routes}
         self.policies = {
@@ -30,6 +33,9 @@ class DNSResponder:
         self.ttl_strategies = {route.name: FixedTTL(route.ttl) for route in settings.routes}
         self.monitor = monitor
         self.clock = clock
+        self.recorder = recorder
+        self._decision_locks = {name: Lock() for name in self.routes}
+        self._last_answer = {}
 
     def respond(self, payload: bytes, client: str = "unknown") -> bytes | None:
         try:
@@ -48,25 +54,42 @@ class DNSResponder:
         elif query.q.qclass != CLASS.IN:
             reply.header.rcode = RCODE.REFUSED
         elif query.q.qtype == QTYPE.A:
-            health = self.monitor.snapshot() if self.monitor is not None else {}
-            ctx = SelectionContext(self.settings.backends, health, self.clock(), name, client)
-            decision = self.policies[name].select(ctx)
-            if decision.backend_id is None:
-                reply.header.rcode = RCODE.SERVFAIL
-                logger.warning("query=%s type=A result=SERVFAIL reason=no_eligible_backend client=%s", name, client)
-            else:
-                decision = replace(decision, ttl=self.ttl_strategies[name].ttl_for(ctx, decision))
-                backend = next(b for b in self.settings.backends if b.id == decision.backend_id)
-                reply.add_answer(
-                    RR(
-                        rname=query.q.qname,
-                        rtype=QTYPE.A,
-                        rclass=CLASS.IN,
-                        ttl=decision.ttl,
-                        rdata=A(backend.address),
+            with self._decision_locks[name]:
+                health = self.monitor.snapshot() if self.monitor is not None else {}
+                ctx = SelectionContext(self.settings.backends, health, self.clock(), name, client)
+                decision = self.policies[name].select(ctx)
+                if decision.backend_id is None:
+                    reply.header.rcode = RCODE.SERVFAIL
+                    logger.warning("query=%s type=A result=SERVFAIL reason=no_eligible_backend client=%s", name, client)
+                else:
+                    decision = replace(decision, ttl=self.ttl_strategies[name].ttl_for(ctx, decision))
+                    backend = next(b for b in self.settings.backends if b.id == decision.backend_id)
+                    reply.add_answer(
+                        RR(
+                            rname=query.q.qname,
+                            rtype=QTYPE.A,
+                            rclass=CLASS.IN,
+                            ttl=decision.ttl,
+                            rdata=A(backend.address),
+                        )
                     )
-                )
-                logger.info("query=%s type=A policy=%s backend=%s ip=%s client=%s", name, self.routes[name].policy, backend.id, backend.address, client)
+                    logger.info("query=%s type=A policy=%s backend=%s ip=%s client=%s", name, self.routes[name].policy, backend.id, backend.address, client)
+                if self.recorder is not None:
+                    previous = self._last_answer.get(name)
+                    changed = name in self._last_answer and previous != decision.backend_id
+                    self._last_answer[name] = decision.backend_id
+                    fields = dict(
+                        name=name, policy=self.routes[name].policy, client=client,
+                        query_id=query.header.id, decision_at=ctx.now,
+                        backend=decision.backend_id, previous_backend=previous,
+                        ttl=decision.ttl, reason=decision.reason, meta=dict(decision.meta),
+                        selection_changed=changed,
+                        rcode=RCODE.get(reply.header.rcode),
+                    )
+                    self.recorder.emit("dns_decision", **fields,
+                                       snapshots={key: asdict(value) for key, value in health.items()})
+                    if changed:
+                        self.recorder.emit("selection_change", **fields)
         else:
             # Known name, no record of this type: NOERROR and an empty answer.
             logger.info("query=%s type=%s unsupported", name, QTYPE.get(query.q.qtype, str(query.q.qtype)))
@@ -93,11 +116,19 @@ def main():
     override = os.environ.get("NETPULSE_POLICY")
     if override:
         settings = replace(settings, policy=override.strip().lower())
-    monitor = ProbeMonitor(settings)
+    event_path = os.environ.get("NETPULSE_EVENT_LOG")
+    event_file = open(event_path, "a", encoding="utf-8", buffering=1) if event_path else nullcontext(None)
+    with event_file as stream:
+        recorder = EventRecorder(stream, run_id=os.environ.get("NETPULSE_RUN_ID")) if stream else None
+        _serve(settings, recorder)
+
+
+def _serve(settings, recorder):
+    monitor = ProbeMonitor(settings, recorder=recorder)
     # Initial health state is determined before DNS accepts queries.
     monitor.run_once()
     monitor.start()
-    responder = DNSResponder(settings, monitor=monitor)
+    responder = DNSResponder(settings, monitor=monitor, recorder=recorder)
     try:
         with _UDPServer((settings.bind, settings.port), _UDPHandler) as server:
             server.responder = responder

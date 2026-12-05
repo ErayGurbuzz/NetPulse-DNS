@@ -305,3 +305,28 @@ docker compose run --rm --no-deps -e DNS_NAME=p1.lab.test client python /app/too
 
 Named policies are a foundation for shadow evaluation, not yet a synchronized
 experiment runner. Under load, shared backends can influence all policies.
+
+### Structured event log
+
+The DNS container writes JSON Lines to `/tmp/netpulse-events.jsonl`. Export it
+before recreating or removing the container:
+
+```powershell
+New-Item -ItemType Directory -Force results | Out-Null
+docker compose cp dns:/tmp/netpulse-events.jsonl results/events.jsonl
+```
+
+For native execution set `NETPULSE_EVENT_LOG` to a writable file path. Each
+process start generates a distinct run ID unless `NETPULSE_RUN_ID` is supplied.
+Records have a schema version, sequence number, UTC timestamp and monotonic time.
+`probe_sample` distinguishes the completed probe time from the last successful
+measurement; a failed sample is not a new latency observation. `health_change`
+records state transitions. `dns_decision` records each configured IN A question,
+including SERVFAIL, the policy reason label, TTL and the snapshots used. The
+reason label currently identifies the selection rule, not its internal branch.
+`selection_change` means a change in successive DNS answers for the same name
+(including transitions to/from SERVFAIL), not migration of a client connection.
+Initial answers are not counted as changes. The log is an intermediate input for
+future experiments, not a performance report. Logging is synchronous and its
+overhead should be measured during calibration. The current sequential probe
+round ID groups samples but does not imply simultaneous measurement.

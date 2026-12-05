@@ -56,6 +56,7 @@ services:
       dockerfile: docker/dns.Dockerfile
     environment:
       NETPULSE_CONFIG: /app/config/lab.yaml
+      NETPULSE_EVENT_LOG: /tmp/netpulse-events.jsonl
       NETPULSE_POLICY: ${NETPULSE_POLICY:-p1}
     volumes:
       - ./config:/app/config:ro
