@@ -1,0 +1,42 @@
+from pathlib import Path
+import pytest
+
+from netpulse_dns.config import from_mapping, load_settings
+
+
+CONFIG = Path(__file__).resolve().parents[1] / "config" / "lab.yaml"
+
+
+def test_lab_configuration():
+    settings = load_settings(CONFIG)
+    assert settings.name == "app.lab.test"
+    assert settings.port == 1053
+    assert [backend.id for backend in settings.backends] == ["A", "B", "C"]
+
+
+def test_invalid_backend_ip_rejected():
+    with pytest.raises(ValueError):
+        from_mapping({"dns": {"name": "app.lab.test"}, "backends": [{"id": "A", "address": "not-an-ip"}]})
+
+
+def test_duplicate_backend_ip_rejected():
+    with pytest.raises(ValueError):
+        from_mapping({"dns": {"name": "app.lab.test"}, "backends": [
+            {"id": "A", "address": "10.0.0.1"}, {"id": "B", "address": "10.0.0.1"}]})
+
+
+def test_policy_configuration():
+    settings = load_settings(CONFIG)
+    assert settings.policy == "p1"
+    assert settings.probe.k_fail == 2
+    assert settings.probe.k_rise == 2
+    with pytest.raises(ValueError, match="Unsupported policy"):
+        from_mapping({"dns": {"name": "app.lab.test", "policy": "p5"},
+                      "backends": [{"id": "A", "address": "10.0.0.1"}]})
+
+
+def test_invalid_health_threshold_rejected():
+    with pytest.raises(ValueError, match="k_fail"):
+        from_mapping({"dns": {"name": "app.lab.test"},
+                      "backends": [{"id": "A", "address": "10.0.0.1"}],
+                      "probe": {"k_fail": 0}})

@@ -1,0 +1,234 @@
+# NetPulse-DNS
+
+**Gecikme ve Erişilebilirlik Farkındalıklı DNS Tabanlı Dinamik Sunucu Yönlendirme Sistemi**
+
+NetPulse-DNS, kontrollü bir Docker laboratuvarında DNS A yanıtları aracılığıyla uygulama sunucusu seçimini karşılaştırmak için geliştirilen bir araştırma prototipidir. DNS servisi Python ve `dnslib` ile yazılmıştır. İstemci, seçilen IP adresindeki HTTP uygulamasına **doğrudan** bağlanır; DNS servisi HTTP trafiğini taşımaz.
+
+## Çalışan bileşenler
+
+- Üç bağımsız HTTP backend (`app-a`, `app-b`, `app-c`).
+- UDP 1053 üzerinden `app.lab.test` için A kaydı üreten Python DNS servisi.
+- DNS sorgularından bağımsız çalışan **prober**: her backend için TCP bağlantı süresi ve HTTP `/health` kontrolü.
+- Erişilebilirlik durum makinesi: `UNKNOWN`, `UP`, `DOWN`; `k_fail` ardışık başarısızlıkta DOWN, `k_rise` ardışık başarıda DOWN'dan UP'a dönüş.
+- **P1:** Sağlık durumuna bakmadan Round Robin.
+- **P2:** Yalnızca UP sunucular arasında Round Robin.
+- **P3:** UP sunucular arasında en düşük *son başarılı TCP connect süresi*.
+- `tc netem` ile backend çıkış trafiğine kontrollü gecikme, jitter ve paket kaybı ekleme (`tools/netem.ps1`).
+- DNS + HTTP istemci doğrulaması ve otomatik testler.
+
+**Henüz geliştirilmedi:** P4 (EWMA + sabit histerezis), P5 (EWMA + uyarlanabilir histerezis), önbellek çözümleyicisi ve E1–E5 ölçüm altyapısı. Bu parçalar aynı projeye eklenecek.
+
+## Mimari
+
+```text
+İstemci ---- DNS A sorgusu ----> Python DNS servisi ----> P1 / P2 / P3 kararı
+   |                                      ^                       |
+   |                                      |                       |
+   |                            Prober + sağlık durumu ----------+
+   |                            TCP connect + HTTP /health
+   |                                      |
+   +------ doğrudan HTTP -------------> A / B / C backend
+```
+
+Prober her backend'e belirli aralıklarla bağlanır. **Ölçtüğü gecikme TCP bağlantısının kurulma süresidir; ICMP ping RTT veya HTTP yanıt süresi değildir.** HTTP `/health` isteği ayrı bir erişilebilirlik kontrolüdür. Prober ölçümleri DNS sorgusu geldikçe başlatılmaz; arka planda güncel tutulur.
+
+## Gereksinimler
+
+- Windows: Docker Desktop (Linux containers / WSL2) ve Docker Compose v2.
+- İlk imaj derlemesi sırasında Python imajları ve bağımlılıklarını indirmek için internet erişimi.
+- Yerel Python testleri için: Python 3.11+ ve `pip install -e ".[dev]"`.
+
+## Başlatma ve temel test
+
+PowerShell'de `D:\NetPulse-DNS` dizinindeyken:
+
+```powershell
+docker compose config
+docker compose up -d --build
+docker compose ps
+docker compose run --rm client
+```
+
+Varsayılan **P1** ile altı ayrı sorguda şu seçim sırası beklenir: `A, B, C, A, B, C`. Docker'da gerçek IP adresleri `config/lab.yaml` ve `compose.yaml` içinde sabittir:
+
+| Backend | IP | HTTP portu |
+|---|---|---|
+| A | `172.29.123.11` | 8000 |
+| B | `172.29.123.12` | 8000 |
+| C | `172.29.123.13` | 8000 |
+
+Her sorgu için dönen IP'ye HTTP `/health` isteği gönderilir ve sunucunun kimliği doğrulanır. Örneğin:
+
+```text
+DNS: dns:1053 | name: app.lab.test
+No  Chosen IP        Backend  Health
+1   172.29.123.11    A        UP
+2   172.29.123.12    B        UP
+3   172.29.123.13    C        UP
+4   172.29.123.11    A        UP
+5   172.29.123.12    B        UP
+6   172.29.123.13    C        UP
+```
+
+Bu **beklenen örnek çıktı**, yeni kodun kullanıcı bilgisayarında çalıştırılmış sonucu değildir. Aynı anda başka DNS istemcileri sorgu gönderirse P1 sıralamasının ilk elemanı kayabilir.
+
+## Prober ölçümlerini inceleme
+
+```powershell
+docker compose logs --tail=30 dns
+```
+
+Örnek log alanları: `backend=A`, `status=UP`, `tcp_connect_ms=0.312`, `success=True`. Bunlar örnek değerlerdir; gerçek gecikmeler bilgisayarına göre değişir. Sunucu durumu değiştiğinde ayrıca `health_change backend=B UP->DOWN` kaydı görünür.
+
+`config/lab.yaml` içindeki prober ayarları:
+
+```yaml
+probe:
+  interval_seconds: 2
+  timeout_seconds: 1
+  http_port: 8000
+  k_fail: 2
+  k_rise: 2
+```
+
+Başlangıçta sunucu durumu UNKNOWN'dur; ilk başarılı kontrolde UP yapılır. UP olan sunucu 2 art arda başarısız kontrolün ardından DOWN olur. DOWN sunucu 2 art arda başarılı kontrolden sonra yeniden UP olur. Bütün sunucular kullanılamazsa **P2 ve P3 SERVFAIL** yanıtı üretir; hiçbir IP uydurulmaz. P1 sağlık durumuna bakmaz.
+
+## P2: erişilebilirlik farkındalıklı Round Robin
+
+PowerShell'de DNS konteynerinin politika seçimini değiştir:
+
+```powershell
+$env:NETPULSE_POLICY = "p2"
+docker compose up -d --no-deps --force-recreate dns
+docker compose run --rm client
+```
+
+`app-b` sunucusunu durdur ve sağlık kontrolünün arızayı saptamasına izin ver:
+
+```powershell
+docker compose stop app-b
+Start-Sleep -Seconds 7
+docker compose logs --tail=25 dns
+docker compose run --rm --no-deps client python /app/tools/smoke_test.py --count 8
+```
+
+Bu denemede başarılı DNS yanıtlarında **yalnızca A ve C** bulunmalıdır; B'nin IP adresi dönmemelidir. Burada `--no-deps` önemlidir: Compose'un durmuş `app-b` servisini test istemcisini başlatırken yanlışlıkla yeniden başlatmasını önler.
+
+Sunucuyu tekrar başlat ve düzelmeyi gözle:
+
+```powershell
+docker compose start app-b
+Start-Sleep -Seconds 7
+docker compose logs --tail=25 dns
+```
+
+## P3: son ölçülen en düşük TCP bağlantı süresi
+
+```powershell
+$env:NETPULSE_POLICY = "p3"
+docker compose up -d --no-deps --force-recreate dns
+docker compose run --rm client
+docker compose logs --tail=25 dns
+```
+
+P3, güncel UP sunucuların son **başarılı TCP bağlantı sürelerine** göre en düşüğü seçer. Bütün backend'ler aynı yerel Docker ağında olduğundan gecikmeler birbirine çok yakın olabilir. Bu yüzden şu anda seçilen sunucunun hep aynı kalması veya değişmesi tek başına performans karşılaştırması sayılmaz. Kontrollü `tc netem` deneylerinde bunu ölçülebilir hâle getireceğiz.
+
+## Kontrollü ağ koşulları (`tc netem`)
+
+Aynı Docker ağındaki TCP bağlantı süreleri çok küçük ve birbirine yakındır. P3 politikasını daha belirgin gecikme farklarıyla sınamak için backend konteynerlerinin **çıkış** (`eth0`) trafiğine `tc netem` uygularız. `iproute2` backend imajında bulunur; `NET_ADMIN` yetkisi yalnızca deneydeki backend konteynerlerine tanımlanır. Netem UDP DNS trafiğini doğrudan değiştirmez: sunucudan çıkan TCP SYN-ACK/HTTP paketlerine etki eder. Bu sayede prober'ın ölçtüğü TCP connect süresi değişebilir. Eklenen tek-yönlü gecikme, ölçülen TCP süresinin birebir aynısı olmak zorunda değildir.
+
+PowerShell'i proje kökünde (`D:\NetPulse-DNS`) aç; yapılandırmayı ilk kez eklediysen backend imajlarını yeniden oluştur:
+
+```powershell
+docker compose up -d --build --force-recreate
+$env:NETPULSE_POLICY = "p3"
+docker compose up -d --no-deps --force-recreate dns
+```
+
+P3 için açıkça farklı gecikmeler uygula:
+
+```powershell
+.\tools\netem.ps1 -Action set -Backend a -DelayMs 10
+.\tools\netem.ps1 -Action set -Backend b -DelayMs 40
+.\tools\netem.ps1 -Action set -Backend c -DelayMs 80
+.\tools\netem.ps1 -Action show
+```
+
+Yeni ölçümlerin tamamlanmasının ardından (prober aralığı yaklaşık iki saniye):
+
+```powershell
+Start-Sleep -Seconds 7
+docker compose logs --tail=18 dns
+docker compose run --rm --no-deps client python /app/tools/smoke_test.py --count 9 --interval 2.5
+```
+
+Bu koşullarda **A** en düşük TCP connect süresini sağlıyorsa P3 onu seçmelidir. Gecikme profilini değiştirip seçimin uyum sağlamasını kontrol et:
+
+```powershell
+.\tools\netem.ps1 -Action set -Backend a -DelayMs 80
+.\tools\netem.ps1 -Action set -Backend c -DelayMs 10
+Start-Sleep -Seconds 7
+docker compose run --rm --no-deps client python /app/tools/smoke_test.py --count 9 --interval 2.5
+```
+
+Profil değişikliğinden sonra **C** en düşük ölçülmüş TCP connect süresine sahipse seçim C'ye kaymalıdır. Kullanılan TCP connect süresi **ICMP RTT değildir**. DNS cevabındaki TTL (5 saniye), bu örnek test istemcisinin her sorguda doğrudan DNS'ye gitmesini etkilemez; önbellek deneyi ayrı kurulacaktır.
+
+Jitter örneği (henüz resmi E5 deney serisi değildir):
+
+```powershell
+.\tools\netem.ps1 -Action set -Backend b -DelayMs 40 -JitterMs 10
+```
+
+Deney sonunda **netem kurallarını temizle**; bunlar silinmeden sonraki ölçümler etkilenir:
+
+```powershell
+.\tools\netem.ps1 -Action reset
+.\tools\netem.ps1 -Action show
+```
+
+`tc` komutu `Operation not permitted` hatası verirse mevcut konteynerlerde `NET_ADMIN` yetkisiyle yeniden oluşturma adımını yaptığından emin ol. `Unknown qdisc "netem"` gibi hata mesajları varsa Docker Desktop'ın Linux çekirdek desteğini ayrıca kontrol et. Bu yapılandırma yalnızca kontrollü Docker laboratuvarı içindir; üretim sunucularına ek yetki verilmesi amaçlanmaz.
+
+Çalışmanı bitirirken:
+
+```powershell
+Remove-Item Env:NETPULSE_POLICY -ErrorAction SilentlyContinue
+docker compose down
+```
+
+## Proje yapısı
+
+```text
+NetPulse-DNS/
+├── compose.yaml                  Konteynerler, IP'ler ve servis sağlığı
+├── config/
+│   └── lab.yaml                  DNS, prober ve backend ayarları
+├── docker/
+│   ├── dns.Dockerfile
+│   └── backend.Dockerfile
+├── src/netpulse_dns/
+│   ├── __main__.py
+│   ├── config.py                 Yapılandırma ve doğrulama
+│   ├── dns_server.py             UDP DNS A sorgu/yanıt işleme
+│   ├── prober.py                 TCP/HTTP ölçümleri ve sağlık durumları
+│   └── policies/
+│       ├── round_robin.py        P1
+│       ├── health_aware_rr.py    P2
+│       └── min_latency.py       P3
+├── services/backend/app.py       Backend HTTP uygulaması
+├── tools/
+│   ├── smoke_test.py             Uçtan uca DNS + HTTP kontrolü
+│   └── netem.ps1                 Ağ koşulları uygulama/sıfırlama
+├── tests/                       Otomatik birim testleri
+└── pyproject.toml                Paket tanımı ve bağımlılıklar
+```
+
+## Birim testleri
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -e ".[dev]"
+python -m pytest -q
+```
+
+Birim testleri Docker ağını taklit etmez; kodun seçim ve durum geçişlerini doğrular. Gerçek entegrasyon, Docker üzerinde çalıştırılan test istemcisiyle kontrol edilir. `NETPULSE_POLICY` ortam değişkeni seçimi önceliklidir; değiştirilmezse `config/lab.yaml` içindeki `dns.policy` kullanılır.

@@ -1,0 +1,22 @@
+# Fixed Docker-network addresses; the policy dynamically selects an A answer.
+dns:
+  name: app.lab.test
+  bind: 0.0.0.0
+  port: 1053
+  ttl: 5
+  policy: p1
+
+probe:
+  interval_seconds: 2
+  timeout_seconds: 1
+  http_port: 8000
+  k_fail: 2
+  k_rise: 2
+
+backends:
+  - id: A
+    address: 172.29.123.11
+  - id: B
+    address: 172.29.123.12
+  - id: C
+    address: 172.29.123.13

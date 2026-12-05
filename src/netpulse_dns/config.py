@@ -1,0 +1,91 @@
+"""Read and validate the laboratory configuration."""
+from dataclasses import dataclass, field
+from ipaddress import IPv4Address
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+@dataclass(frozen=True)
+class Backend:
+    id: str
+    address: str
+
+    def __post_init__(self):
+        if not self.id.strip():
+            raise ValueError("Backend id cannot be empty")
+        IPv4Address(self.address)
+
+
+@dataclass(frozen=True)
+class ProbeSettings:
+    interval_seconds: float = 2.0
+    timeout_seconds: float = 1.0
+    http_port: int = 8000
+    k_fail: int = 2
+    k_rise: int = 2
+
+    def __post_init__(self):
+        if self.interval_seconds <= 0 or self.timeout_seconds <= 0:
+            raise ValueError("Probe interval and timeout must be positive")
+        if not 1 <= self.http_port <= 65535:
+            raise ValueError("Probe HTTP port must be between 1 and 65535")
+        if self.k_fail < 1 or self.k_rise < 1:
+            raise ValueError("Probe k_fail and k_rise must be positive integers")
+
+
+@dataclass(frozen=True)
+class Settings:
+    name: str
+    bind: str
+    port: int
+    ttl: int
+    backends: tuple[Backend, ...]
+    policy: str = "p1"
+    probe: ProbeSettings = field(default_factory=ProbeSettings)
+
+    def __post_init__(self):
+        if not self.name or "." not in self.name:
+            raise ValueError("DNS name must be a qualified domain name")
+        if not 1 <= self.port <= 65535:
+            raise ValueError("DNS port must be between 1 and 65535")
+        if not 0 <= self.ttl <= 86400:
+            raise ValueError("DNS TTL must be between 0 and 86400 seconds")
+        if not self.backends:
+            raise ValueError("At least one backend is required")
+        if self.policy not in {"p1", "p2", "p3"}:
+            raise ValueError(f"Unsupported policy: {self.policy}; available: p1, p2, p3")
+        ids = [backend.id for backend in self.backends]
+        addresses = [backend.address for backend in self.backends]
+        if len(set(ids)) != len(ids) or len(set(addresses)) != len(addresses):
+            raise ValueError("Backend identifiers and IP addresses must be unique")
+        IPv4Address(self.bind)
+
+
+def from_mapping(data: dict[str, Any]) -> Settings:
+    dns = data["dns"]
+    probe = data.get("probe", {})
+    return Settings(
+        name=str(dns["name"]).rstrip(".").lower(),
+        bind=str(dns.get("bind", "0.0.0.0")),
+        port=int(dns.get("port", 1053)),
+        ttl=int(dns.get("ttl", 5)),
+        policy=str(dns.get("policy", "p1")).lower(),
+        backends=tuple(Backend(str(row["id"]), str(row["address"])) for row in data["backends"]),
+        probe=ProbeSettings(
+            interval_seconds=float(probe.get("interval_seconds", 2.0)),
+            timeout_seconds=float(probe.get("timeout_seconds", 1.0)),
+            http_port=int(probe.get("http_port", 8000)),
+            k_fail=int(probe.get("k_fail", 2)),
+            k_rise=int(probe.get("k_rise", 2)),
+        ),
+    )
+
+
+def load_settings(path: str | Path) -> Settings:
+    with Path(path).open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    if not isinstance(data, dict):
+        raise ValueError("Configuration must be a YAML mapping")
+    return from_mapping(data)

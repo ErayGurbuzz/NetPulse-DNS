@@ -1,0 +1,104 @@
+name: netpulse-dns
+
+x-backend: &backend
+  build:
+    context: .
+    dockerfile: docker/backend.Dockerfile
+  networks:
+    lab: {}
+  # Laboratory only: allow traffic shaping on the backend network interface.
+  cap_add:
+    - NET_ADMIN
+
+services:
+  app-a:
+    <<: *backend
+    environment:
+      SERVER_ID: A
+    networks:
+      lab:
+        ipv4_address: 172.29.123.11
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  app-b:
+    <<: *backend
+    environment:
+      SERVER_ID: B
+    networks:
+      lab:
+        ipv4_address: 172.29.123.12
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  app-c:
+    <<: *backend
+    environment:
+      SERVER_ID: C
+    networks:
+      lab:
+        ipv4_address: 172.29.123.13
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  dns:
+    build:
+      context: .
+      dockerfile: docker/dns.Dockerfile
+    environment:
+      NETPULSE_CONFIG: /app/config/lab.yaml
+      NETPULSE_POLICY: ${NETPULSE_POLICY:-p1}
+    volumes:
+      - ./config:/app/config:ro
+    ports:
+      - "127.0.0.1:1053:1053/udp"
+    healthcheck:
+      # Query an unknown name so health checks never advance P1 round-robin.
+      test: ["CMD", "python", "-c", "import socket; from dnslib import DNSRecord,RCODE; q=DNSRecord.question('dns-health.lab.test'); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(2); s.sendto(q.pack(),('127.0.0.1',1053)); r=DNSRecord.parse(s.recv(512)); assert r.header.rcode==RCODE.NXDOMAIN"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    depends_on:
+      app-a:
+        condition: service_healthy
+      app-b:
+        condition: service_healthy
+      app-c:
+        condition: service_healthy
+    networks:
+      lab:
+        ipv4_address: 172.29.123.10
+
+  client:
+    build:
+      context: .
+      dockerfile: docker/dns.Dockerfile
+    profiles: ["tools"]
+    command: ["python", "/app/tools/smoke_test.py"]
+    environment:
+      DNS_HOST: dns
+      DNS_PORT: "1053"
+      DNS_NAME: app.lab.test
+      HTTP_PORT: "8000"
+    depends_on:
+      dns:
+        condition: service_healthy
+    networks:
+      - lab
+
+networks:
+  lab:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.123.0/24
