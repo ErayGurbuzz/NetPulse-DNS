@@ -31,6 +31,7 @@ class BackendSnapshot:
     tcp_connect_ms: float | None = None
     consecutive_failures: int = 0
     consecutive_successes: int = 0
+    ewma_connect_ms: float | None = None
 
 
 def check_backend(backend: Backend, settings: ProbeSettings) -> ProbeMeasurement:
@@ -93,11 +94,12 @@ class ProbeMonitor:
             if updated.status != previous.status:
                 logger.info("health_change backend=%s %s->%s", backend.id, previous.status, updated.status)
             logger.info(
-                "probe backend=%s status=%s success=%s tcp_connect_ms=%s failures=%s successes=%s error=%s",
+                "probe backend=%s status=%s success=%s tcp_connect_ms=%s ewma_ms=%s failures=%s successes=%s error=%s",
                 backend.id,
                 updated.status,
                 measurement.success,
                 f"{measurement.tcp_connect_ms:.3f}" if measurement.tcp_connect_ms is not None else "-",
+                f"{updated.ewma_connect_ms:.3f}" if updated.ewma_connect_ms is not None else "-",
                 updated.consecutive_failures,
                 updated.consecutive_successes,
                 measurement.error or "-",
@@ -107,25 +109,33 @@ class ProbeMonitor:
         config = self.settings.probe
         if measurement.success:
             successes = state.consecutive_successes + 1
-            # On startup UNKNOWN becomes UP on the first successful check;
-            # recovering from DOWN requires k_rise consecutive successes.
+            # UNKNOWN becomes UP on the first success; DOWN requires k_rise.
             status = "UP" if state.status == "UNKNOWN" or successes >= config.k_rise else state.status
+            # EWMA is updated exactly once per successful *probe*, never per DNS query.
+            # A recovering backend starts a fresh EWMA to avoid stale pre-failure samples.
+            ewma = None
+            if status == "UP" and measurement.tcp_connect_ms is not None:
+                previous = state.ewma_connect_ms if state.status == "UP" else None
+                alpha = self.settings.p4.alpha
+                ewma = (measurement.tcp_connect_ms if previous is None else
+                        alpha * measurement.tcp_connect_ms + (1 - alpha) * previous)
             return BackendSnapshot(
                 status=status,
                 tcp_connect_ms=measurement.tcp_connect_ms,
                 consecutive_failures=0,
                 consecutive_successes=successes if status == "DOWN" else 0,
+                ewma_connect_ms=ewma,
             )
 
         failures = state.consecutive_failures + 1
         status = "DOWN" if failures >= config.k_fail else state.status
         return BackendSnapshot(
             status=status,
-            # Keep the last *successful* TCP measurement while UP; after k_fail
-            # the backend is excluded by health-aware policies anyway.
+            # Keep most recent successful measurement during a transient failure.
             tcp_connect_ms=state.tcp_connect_ms,
             consecutive_failures=failures if status != "DOWN" else 0,
             consecutive_successes=0,
+            ewma_connect_ms=state.ewma_connect_ms if status == "UP" else None,
         )
 
     def start(self) -> None:

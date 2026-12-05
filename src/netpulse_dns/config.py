@@ -36,6 +36,20 @@ class ProbeSettings:
 
 
 @dataclass(frozen=True)
+class P4Settings:
+    """Fixed-hysteresis policy parameters shared with the probe EWMA."""
+
+    alpha: float = 0.3
+    hysteresis_fraction: float = 0.10
+
+    def __post_init__(self):
+        if not 0 < self.alpha <= 1:
+            raise ValueError("P4 alpha must be in (0, 1]")
+        if not 0 <= self.hysteresis_fraction < 1:
+            raise ValueError("P4 hysteresis_fraction must be in [0, 1)")
+
+
+@dataclass(frozen=True)
 class Settings:
     name: str
     bind: str
@@ -44,6 +58,7 @@ class Settings:
     backends: tuple[Backend, ...]
     policy: str = "p1"
     probe: ProbeSettings = field(default_factory=ProbeSettings)
+    p4: P4Settings = field(default_factory=P4Settings)
 
     def __post_init__(self):
         if not self.name or "." not in self.name:
@@ -54,8 +69,8 @@ class Settings:
             raise ValueError("DNS TTL must be between 0 and 86400 seconds")
         if not self.backends:
             raise ValueError("At least one backend is required")
-        if self.policy not in {"p1", "p2", "p3"}:
-            raise ValueError(f"Unsupported policy: {self.policy}; available: p1, p2, p3")
+        if self.policy not in {"p1", "p2", "p3", "p4"}:
+            raise ValueError(f"Unsupported policy: {self.policy}; available: p1, p2, p3, p4")
         ids = [backend.id for backend in self.backends]
         addresses = [backend.address for backend in self.backends]
         if len(set(ids)) != len(ids) or len(set(addresses)) != len(addresses):
@@ -66,6 +81,7 @@ class Settings:
 def from_mapping(data: dict[str, Any]) -> Settings:
     dns = data["dns"]
     probe = data.get("probe", {})
+    p4 = data.get("p4", {})
     return Settings(
         name=str(dns["name"]).rstrip(".").lower(),
         bind=str(dns.get("bind", "0.0.0.0")),
@@ -73,6 +89,10 @@ def from_mapping(data: dict[str, Any]) -> Settings:
         ttl=int(dns.get("ttl", 5)),
         policy=str(dns.get("policy", "p1")).lower(),
         backends=tuple(Backend(str(row["id"]), str(row["address"])) for row in data["backends"]),
+        p4=P4Settings(
+            alpha=float(p4.get("alpha", 0.3)),
+            hysteresis_fraction=float(p4.get("hysteresis_fraction", 0.10)),
+        ),
         probe=ProbeSettings(
             interval_seconds=float(probe.get("interval_seconds", 2.0)),
             timeout_seconds=float(probe.get("timeout_seconds", 1.0)),

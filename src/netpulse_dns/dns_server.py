@@ -18,7 +18,7 @@ class DNSResponder:
 
     def __init__(self, settings: Settings, policy=None, monitor: ProbeMonitor | None = None):
         self.settings = settings
-        self.policy = policy if policy is not None else create_policy(settings.policy)
+        self.policy = policy if policy is not None else create_policy(settings.policy, hysteresis_fraction=settings.p4.hysteresis_fraction)
         self.monitor = monitor
 
     def respond(self, payload: bytes, client: str = "unknown") -> bytes | None:

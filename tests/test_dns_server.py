@@ -77,3 +77,27 @@ def test_p3_dns_response_uses_lowest_tcp_latency():
     reply = DNSRecord.parse(responder.respond(DNSRecord.question("app.lab.test", "A").pack()))
     assert reply.header.rcode == RCODE.NOERROR
     assert str(reply.rr[0].rdata) == "172.29.123.12"
+
+
+def test_dns_p4_holds_current_until_candidate_is_significantly_better():
+    from netpulse_dns.config import Backend, P4Settings, Settings
+    from netpulse_dns.prober import ProbeMeasurement, ProbeMonitor
+    backends = (Backend("A", "10.0.0.1"), Backend("B", "10.0.0.2"))
+    readings = {"A": 40.0, "B": 60.0}
+    settings = Settings(name="app.lab.test", bind="127.0.0.1", port=1053, ttl=5,
+                        backends=backends, policy="p4", p4=P4Settings(alpha=1.0, hysteresis_fraction=0.1))
+    monitor = ProbeMonitor(settings, checker=lambda b, s: ProbeMeasurement(True, readings[b.id]))
+    monitor.run_once()
+    responder = DNSResponder(settings, monitor=monitor)
+    q = DNSRecord.question("app.lab.test", "A")
+    def chosen():
+        answer = DNSRecord.parse(responder.respond(q.pack()))
+        assert answer.header.rcode == RCODE.NOERROR
+        return str(answer.rr[0].rdata)
+    assert chosen() == "10.0.0.1"
+    readings["B"] = 38
+    monitor.run_once()
+    assert chosen() == "10.0.0.1"  # <10% improvement
+    readings["B"] = 30
+    monitor.run_once()
+    assert chosen() == "10.0.0.2"

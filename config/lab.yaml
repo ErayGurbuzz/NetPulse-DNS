@@ -13,6 +13,11 @@ probe:
   k_fail: 2
   k_rise: 2
 
+# P4: EWMA updated on each successful probe; fixed hysteresis for DNS selection.
+p4:
+  alpha: 0.3
+  hysteresis_fraction: 0.10
+
 backends:
   - id: A
     address: 172.29.123.11

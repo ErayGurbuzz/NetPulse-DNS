@@ -40,3 +40,17 @@ def test_invalid_health_threshold_rejected():
         from_mapping({"dns": {"name": "app.lab.test"},
                       "backends": [{"id": "A", "address": "10.0.0.1"}],
                       "probe": {"k_fail": 0}})
+
+
+def test_p4_parameters_are_validated():
+    from netpulse_dns.config import P4Settings
+    assert P4Settings().alpha == 0.3
+    for invalid in (0, -0.1, 1.01):
+        with pytest.raises(ValueError, match="alpha"):
+            P4Settings(alpha=invalid)
+    for invalid in (-0.01, 1.0):
+        with pytest.raises(ValueError, match="hysteresis_fraction"):
+            P4Settings(hysteresis_fraction=invalid)
+    assert from_mapping({"dns": {"name": "app.lab.test", "policy": "p4"},
+                         "backends": [{"id": "A", "address": "10.0.0.1"}],
+                         "p4": {"alpha": 0.5, "hysteresis_fraction": 0.2}}).p4.alpha == 0.5

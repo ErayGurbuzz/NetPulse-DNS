@@ -13,15 +13,16 @@ NetPulse-DNS, kontrollü bir Docker laboratuvarında DNS A yanıtları aracılı
 - **P1:** Sağlık durumuna bakmadan Round Robin.
 - **P2:** Yalnızca UP sunucular arasında Round Robin.
 - **P3:** UP sunucular arasında en düşük *son başarılı TCP connect süresi*.
+- **P4:** Her başarılı prober ölçümünde EWMA ile yumuşatılmış TCP connect süresi ve **sabit histerezis** kullanarak kararlı sunucu seçimi. Seçili sunucu DOWN olduğunda eşik beklenmeden diğer çalışan sunucuya geçilir.
 - `tc netem` ile backend çıkış trafiğine kontrollü gecikme, jitter ve paket kaybı ekleme (`tools/netem.ps1`).
 - DNS + HTTP istemci doğrulaması ve otomatik testler.
 
-**Henüz geliştirilmedi:** P4 (EWMA + sabit histerezis), P5 (EWMA + uyarlanabilir histerezis), önbellek çözümleyicisi ve E1–E5 ölçüm altyapısı. Bu parçalar aynı projeye eklenecek.
+**Henüz geliştirilmedi:** P5 (EWMA + uyarlanabilir histerezis), önbellek çözümleyicisi ve E1–E5 ölçüm altyapısı. Bu parçalar aynı projeye eklenecek.
 
 ## Mimari
 
 ```text
-İstemci ---- DNS A sorgusu ----> Python DNS servisi ----> P1 / P2 / P3 kararı
+İstemci ---- DNS A sorgusu ----> Python DNS servisi ----> P1 / P2 / P3 / P4 kararı
    |                                      ^                       |
    |                                      |                       |
    |                            Prober + sağlık durumu ----------+
@@ -91,7 +92,7 @@ probe:
   k_rise: 2
 ```
 
-Başlangıçta sunucu durumu UNKNOWN'dur; ilk başarılı kontrolde UP yapılır. UP olan sunucu 2 art arda başarısız kontrolün ardından DOWN olur. DOWN sunucu 2 art arda başarılı kontrolden sonra yeniden UP olur. Bütün sunucular kullanılamazsa **P2 ve P3 SERVFAIL** yanıtı üretir; hiçbir IP uydurulmaz. P1 sağlık durumuna bakmaz.
+Başlangıçta sunucu durumu UNKNOWN'dur; ilk başarılı kontrolde UP yapılır. UP olan sunucu 2 art arda başarısız kontrolün ardından DOWN olur. DOWN sunucu 2 art arda başarılı kontrolden sonra yeniden UP olur. Bütün sunucular kullanılamazsa **P2, P3 ve P4 SERVFAIL** yanıtı üretir; hiçbir IP uydurulmaz. P1 sağlık durumuna bakmaz.
 
 ## P2: erişilebilirlik farkındalıklı Round Robin
 
@@ -132,6 +133,59 @@ docker compose logs --tail=25 dns
 ```
 
 P3, güncel UP sunucuların son **başarılı TCP bağlantı sürelerine** göre en düşüğü seçer. Bütün backend'ler aynı yerel Docker ağında olduğundan gecikmeler birbirine çok yakın olabilir. Bu yüzden şu anda seçilen sunucunun hep aynı kalması veya değişmesi tek başına performans karşılaştırması sayılmaz. Kontrollü `tc netem` deneylerinde bunu ölçülebilir hâle getireceğiz.
+
+## P4: EWMA ve sabit histerezis
+
+P4 sunucu seçiminde ham son TCP ölçümü yerine, prober'ın her başarılı kontrolünde bir kez hesaplanan **EWMA** değerini kullanır:
+
+`S(t) = alpha * x(t) + (1-alpha) * S(t-1)`
+
+İlk başarılı ölçüm başlangıç EWMA değeri olarak alınır. Varsayılan `alpha=0.3` ve `hysteresis_fraction=0.10` değerleri `config/lab.yaml` içinden ayarlanabilir. Bu değerler deney başlangıç parametreleridir, optimize edildikleri iddia edilmez. Seçili sunucu A yerine yeni aday B ancak `EWMA_B < (1-h) * EWMA_A` olduğunda seçilir. Küçük bir avantaj seçim değiştirmez. A DOWN olduğunda ise bu koşul beklenmez; sağlık durumunda UP olan bir başka sunucu seçilir. Bütün sunucular DOWN ise SERVFAIL verilir. DNS sorgularının sıklığı EWMA'nın güncelleme sıklığını etkilemez.
+
+Önce `NETPULSE_POLICY=p4` etkinleştirip yalnızca DNS servisini yeniden oluşturabilirsin:
+
+```powershell
+$env:NETPULSE_POLICY = "p4"
+docker compose up -d --build --no-deps --force-recreate dns
+docker compose logs --tail=12 dns
+```
+
+Loglarda `policy=p4`, `tcp_connect_ms` ve `ewma_ms` alanları görünmelidir. P4 gerçek bir sunucu değişikliği yaptığında `selection_change policy=p4 ...` kaydı oluşturur. Seçimin aynı kaldığı sorgular için böyle bir kayıt üretilmez.
+
+Tekrarlanabilir bir kontrol için netem profillerini uygula:
+
+```powershell
+.\tools\netem.ps1 -Action set -Backend a -DelayMs 40
+.\tools\netem.ps1 -Action set -Backend b -DelayMs 43
+.\tools\netem.ps1 -Action set -Backend c -DelayMs 80
+Start-Sleep -Seconds 12
+docker compose run --rm --no-deps client python /app/tools/smoke_test.py --count 6 --interval 2.5
+```
+
+P4'ün ilk seçiminde genellikle A beklenir. Ardından A'yı biraz yavaşlatıp B'yi biraz hızlandır:
+
+```powershell
+.\tools\netem.ps1 -Action set -Backend a -DelayMs 44
+.\tools\netem.ps1 -Action set -Backend b -DelayMs 40
+Start-Sleep -Seconds 12
+docker compose run --rm --no-deps client python /app/tools/smoke_test.py --count 6 --interval 2.5
+```
+
+B'nin avantajı yaklaşık %9 ise **P4'ün A'da kalması** beklenebilir; gerçek kararda ham netem ayarları değil prober'ın ölçtüğü EWMA değerleri belirleyicidir. Bu testte mutlak seçim veya sonuç garantisi yoktur; loglarla doğrulanmalıdır. B lehine büyük fark oluşturursan P4'ün geçiş yapması gerekir:
+
+```powershell
+.\tools\netem.ps1 -Action set -Backend a -DelayMs 80
+.\tools\netem.ps1 -Action set -Backend b -DelayMs 10
+Start-Sleep -Seconds 12
+docker compose run --rm --no-deps client python /app/tools/smoke_test.py --count 6 --interval 2.5
+docker compose logs --since=2m dns | Select-String -Pattern "selection_change|query=app.lab.test"
+```
+
+Deney sonunda netem'i temizle:
+
+```powershell
+.\tools\netem.ps1 -Action reset
+``` **Bu test P4'ün çalışma kontrolüdür, P4 ve P5 için resmi karşılaştırma değildir.** P5/E1–E5 için zaman damgalı deney altyapısı henüz eklenecektir.
 
 ## Kontrollü ağ koşulları (`tc netem`)
 
@@ -213,7 +267,8 @@ NetPulse-DNS/
 │   └── policies/
 │       ├── round_robin.py        P1
 │       ├── health_aware_rr.py    P2
-│       └── min_latency.py       P3
+│       ├── min_latency.py       P3
+│       └── ewma_hysteresis.py   P4
 ├── services/backend/app.py       Backend HTTP uygulaması
 ├── tools/
 │   ├── smoke_test.py             Uçtan uca DNS + HTTP kontrolü
