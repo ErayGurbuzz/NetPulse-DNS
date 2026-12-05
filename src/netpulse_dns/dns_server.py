@@ -10,6 +10,7 @@ from dnslib import A, CLASS, DNSRecord, DNSError, QTYPE, RCODE, RR
 from .config import Settings, load_settings
 from .policies import SelectionContext, create_routing_policy
 from .prober import ProbeMonitor
+from .ttl import FixedTTL
 
 logger = logging.getLogger("netpulse_dns")
 
@@ -19,7 +20,14 @@ class DNSResponder:
 
     def __init__(self, settings: Settings, policy=None, monitor: ProbeMonitor | None = None, *, clock=monotonic):
         self.settings = settings
-        self.policy = policy if policy is not None else create_routing_policy(settings.policy, hysteresis_fraction=settings.p4.hysteresis_fraction)
+        self.routes = {route.name: route for route in settings.routes}
+        self.policies = {
+            route.name: create_routing_policy(route.policy, hysteresis_fraction=settings.p4.hysteresis_fraction)
+            for route in settings.routes
+        }
+        if policy is not None:
+            self.policies[settings.name] = policy
+        self.ttl_strategies = {route.name: FixedTTL(route.ttl) for route in settings.routes}
         self.monitor = monitor
         self.clock = clock
 
@@ -35,30 +43,30 @@ class DNSResponder:
 
         reply = query.reply(aa=1, ra=0)
         name = str(query.q.qname).rstrip(".").lower()
-        if name != self.settings.name:
+        if name not in self.routes:
             reply.header.rcode = RCODE.NXDOMAIN
         elif query.q.qclass != CLASS.IN:
             reply.header.rcode = RCODE.REFUSED
         elif query.q.qtype == QTYPE.A:
             health = self.monitor.snapshot() if self.monitor is not None else {}
-            decision = self.policy.select(SelectionContext(
-                self.settings.backends, health, self.clock(), name, client
-            ))
+            ctx = SelectionContext(self.settings.backends, health, self.clock(), name, client)
+            decision = self.policies[name].select(ctx)
             if decision.backend_id is None:
                 reply.header.rcode = RCODE.SERVFAIL
                 logger.warning("query=%s type=A result=SERVFAIL reason=no_eligible_backend client=%s", name, client)
             else:
+                decision = replace(decision, ttl=self.ttl_strategies[name].ttl_for(ctx, decision))
                 backend = next(b for b in self.settings.backends if b.id == decision.backend_id)
                 reply.add_answer(
                     RR(
                         rname=query.q.qname,
                         rtype=QTYPE.A,
                         rclass=CLASS.IN,
-                        ttl=self.settings.ttl,
+                        ttl=decision.ttl,
                         rdata=A(backend.address),
                     )
                 )
-                logger.info("query=%s type=A policy=%s backend=%s ip=%s client=%s", name, self.settings.policy, backend.id, backend.address, client)
+                logger.info("query=%s type=A policy=%s backend=%s ip=%s client=%s", name, self.routes[name].policy, backend.id, backend.address, client)
         else:
             # Known name, no record of this type: NOERROR and an empty answer.
             logger.info("query=%s type=%s unsupported", name, QTYPE.get(query.q.qtype, str(query.q.qtype)))

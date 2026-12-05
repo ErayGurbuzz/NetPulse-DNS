@@ -5,6 +5,11 @@ dns:
   port: 1053
   ttl: 5
   policy: p1
+  names:
+    - {name: p1.lab.test, policy: p1, ttl_strategy: fixed}
+    - {name: p2.lab.test, policy: p2, ttl_strategy: fixed}
+    - {name: p3.lab.test, policy: p3, ttl_strategy: fixed}
+    - {name: p4.lab.test, policy: p4, ttl_strategy: fixed}
 
 probe:
   interval_seconds: 2

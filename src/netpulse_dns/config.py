@@ -50,6 +50,25 @@ class P4Settings:
 
 
 @dataclass(frozen=True)
+class NamedRoute:
+    name: str
+    policy: str
+    ttl: int = 5
+    ttl_strategy: str = "fixed"
+
+    def __post_init__(self):
+        from .policies import policy_names
+        if not self.name or "." not in self.name:
+            raise ValueError("DNS name must be a qualified domain name")
+        if self.policy not in policy_names():
+            raise ValueError(f"Unsupported policy: {self.policy}")
+        if self.ttl_strategy != "fixed":
+            raise ValueError(f"Unsupported TTL strategy: {self.ttl_strategy}")
+        if not 0 <= self.ttl <= 86400:
+            raise ValueError("DNS TTL must be between 0 and 86400 seconds")
+
+
+@dataclass(frozen=True)
 class Settings:
     name: str
     bind: str
@@ -59,6 +78,8 @@ class Settings:
     policy: str = "p1"
     probe: ProbeSettings = field(default_factory=ProbeSettings)
     p4: P4Settings = field(default_factory=P4Settings)
+
+    names: tuple[NamedRoute, ...] = ()
 
     def __post_init__(self):
         if not self.name or "." not in self.name:
@@ -77,18 +98,43 @@ class Settings:
         if len(set(ids)) != len(ids) or len(set(addresses)) != len(addresses):
             raise ValueError("Backend identifiers and IP addresses must be unique")
         IPv4Address(self.bind)
+        names = [route.name for route in self.routes]
+        if len(set(names)) != len(names):
+            raise ValueError("DNS names must be unique")
+
+    @property
+    def routes(self) -> tuple[NamedRoute, ...]:
+        return (NamedRoute(self.name, self.policy, self.ttl), *self.names)
 
 
 def from_mapping(data: dict[str, Any]) -> Settings:
     dns = data["dns"]
     probe = data.get("probe", {})
     p4 = data.get("p4", {})
+    ttl = int(dns.get("ttl", 5))
+    rows = dns.get("names", [])
+    if not isinstance(rows, list):
+        raise ValueError("dns.names must be a list")
+    routes = tuple(NamedRoute(
+        name=str(row["name"]).rstrip(".").lower(),
+        policy=str(row["policy"]).lower(),
+        ttl=int(row.get("ttl", ttl)),
+        ttl_strategy=str(row.get("ttl_strategy", "fixed")).lower(),
+    ) for row in rows)
+    if "name" in dns:
+        primary = NamedRoute(str(dns["name"]).rstrip(".").lower(),
+                             str(dns.get("policy", "p1")).lower(), ttl)
+    elif routes:
+        primary, routes = routes[0], routes[1:]
+    else:
+        raise ValueError("dns.name or a nonempty dns.names is required")
     return Settings(
-        name=str(dns["name"]).rstrip(".").lower(),
+        name=primary.name,
         bind=str(dns.get("bind", "0.0.0.0")),
         port=int(dns.get("port", 1053)),
-        ttl=int(dns.get("ttl", 5)),
-        policy=str(dns.get("policy", "p1")).lower(),
+        ttl=primary.ttl,
+        policy=primary.policy,
+        names=routes,
         backends=tuple(Backend(str(row["id"]), str(row["address"])) for row in data["backends"]),
         p4=P4Settings(
             alpha=float(p4.get("alpha", 0.3)),

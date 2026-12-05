@@ -101,3 +101,22 @@ def test_dns_p4_holds_current_until_candidate_is_significantly_better():
     readings["B"] = 30
     monitor.run_once()
     assert chosen() == "10.0.0.2"
+
+
+def test_named_policies_have_independent_state_and_ttl():
+    from netpulse_dns.config import from_mapping
+    settings = from_mapping({"dns": {"name": "app.lab.test", "ttl": 5, "names": [
+        {"name": "p1.lab.test", "policy": "p1", "ttl": 15},
+        {"name": "p2.lab.test", "policy": "p2"},
+    ]}, "backends": [{"id": "A", "address": "10.0.0.1"}, {"id": "B", "address": "10.0.0.2"}]})
+    responder = DNSResponder(settings)
+
+    def ask(name):
+        return DNSRecord.parse(responder.respond(DNSRecord.question(name, "A").pack()))
+
+    for ip in ("10.0.0.1", "10.0.0.2"):
+        for name, ttl in (("app.lab.test", 5), ("p1.lab.test", 15)):
+            reply = ask(name)
+            assert str(reply.rr[0].rdata) == ip
+            assert reply.rr[0].ttl == ttl
+    assert ask("p2.lab.test").header.rcode == RCODE.SERVFAIL

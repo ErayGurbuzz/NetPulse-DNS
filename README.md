@@ -287,3 +287,21 @@ python -m pytest -q
 ```
 
 Birim testleri Docker ağını taklit etmez; kodun seçim ve durum geçişlerini doğrular. Gerçek entegrasyon, Docker üzerinde çalıştırılan test istemcisiyle kontrol edilir. `NETPULSE_POLICY` ortam değişkeni seçimi önceliklidir; değiştirilmezse `config/lab.yaml` içindeki `dns.policy` kullanılır.
+
+### Named routing policies
+
+`dns.names` can define additional DNS names with independent policy instances.
+Each entry has `name`, `policy`, optional `ttl` (defaults to `dns.ttl`), and
+`ttl_strategy: fixed`. The existing `dns.name` / `dns.policy` fields remain
+supported; if `dns.name` is omitted, the first entry becomes the primary name.
+`NETPULSE_POLICY` overrides only the primary name. All names share probe data,
+not policy state. Only fixed TTL is implemented at present.
+
+For example, query the independent P1 name from the Docker client:
+
+```powershell
+docker compose run --rm --no-deps -e DNS_NAME=p1.lab.test client python /app/tools/smoke_test.py --count 6
+```
+
+Named policies are a foundation for shadow evaluation, not yet a synchronized
+experiment runner. Under load, shared backends can influence all policies.
