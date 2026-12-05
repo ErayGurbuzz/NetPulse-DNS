@@ -69,8 +69,9 @@ class Settings:
             raise ValueError("DNS TTL must be between 0 and 86400 seconds")
         if not self.backends:
             raise ValueError("At least one backend is required")
-        if self.policy not in {"p1", "p2", "p3", "p4"}:
-            raise ValueError(f"Unsupported policy: {self.policy}; available: p1, p2, p3, p4")
+        from .policies import policy_names
+        if self.policy not in policy_names():
+            raise ValueError(f"Unsupported policy: {self.policy}; available: {', '.join(policy_names())}")
         ids = [backend.id for backend in self.backends]
         addresses = [backend.address for backend in self.backends]
         if len(set(ids)) != len(ids) or len(set(addresses)) != len(addresses):

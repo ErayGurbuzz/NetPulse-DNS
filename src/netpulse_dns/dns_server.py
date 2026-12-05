@@ -3,11 +3,12 @@ from dataclasses import replace
 import logging
 import os
 import socketserver
+from time import monotonic
 
 from dnslib import A, CLASS, DNSRecord, DNSError, QTYPE, RCODE, RR
 
 from .config import Settings, load_settings
-from .policies import NoHealthyBackendError, create_policy
+from .policies import SelectionContext, create_routing_policy
 from .prober import ProbeMonitor
 
 logger = logging.getLogger("netpulse_dns")
@@ -16,10 +17,11 @@ logger = logging.getLogger("netpulse_dns")
 class DNSResponder:
     """Translate DNS questions into A responses using the active policy."""
 
-    def __init__(self, settings: Settings, policy=None, monitor: ProbeMonitor | None = None):
+    def __init__(self, settings: Settings, policy=None, monitor: ProbeMonitor | None = None, *, clock=monotonic):
         self.settings = settings
-        self.policy = policy if policy is not None else create_policy(settings.policy, hysteresis_fraction=settings.p4.hysteresis_fraction)
+        self.policy = policy if policy is not None else create_routing_policy(settings.policy, hysteresis_fraction=settings.p4.hysteresis_fraction)
         self.monitor = monitor
+        self.clock = clock
 
     def respond(self, payload: bytes, client: str = "unknown") -> bytes | None:
         try:
@@ -39,15 +41,14 @@ class DNSResponder:
             reply.header.rcode = RCODE.REFUSED
         elif query.q.qtype == QTYPE.A:
             health = self.monitor.snapshot() if self.monitor is not None else {}
-            try:
-                if self.settings.policy == "p1":
-                    backend = self.policy.select(self.settings.backends)
-                else:
-                    backend = self.policy.select(self.settings.backends, health)
-            except NoHealthyBackendError:
+            decision = self.policy.select(SelectionContext(
+                self.settings.backends, health, self.clock(), name, client
+            ))
+            if decision.backend_id is None:
                 reply.header.rcode = RCODE.SERVFAIL
                 logger.warning("query=%s type=A result=SERVFAIL reason=no_eligible_backend client=%s", name, client)
             else:
+                backend = next(b for b in self.settings.backends if b.id == decision.backend_id)
                 reply.add_answer(
                     RR(
                         rname=query.q.qname,

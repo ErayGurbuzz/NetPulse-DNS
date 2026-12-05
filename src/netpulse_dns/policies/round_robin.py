@@ -12,7 +12,7 @@ class RoundRobinPolicy:
         self._position = 0
         self._lock = Lock()
 
-    def select(self, candidates: Sequence[Backend]) -> Backend:
+    def select(self, candidates: Sequence[Backend], health=None) -> Backend:
         if not candidates:
             raise ValueError("At least one candidate backend is required")
         with self._lock:
