@@ -345,3 +345,14 @@ These metadata queries do not consume routing decisions. This is still a small
 UDP-only laboratory service, not a full authoritative DNS implementation;
 TCP transport, DNSSEC, zone transfers and general EDNS options are not supported.
 Resolver interoperability must be verified when the caching resolver is added.
+
+### Checking an expected DNS selection sequence
+
+With all backends healthy and the `p1.lab.test` policy freshly started:
+
+```powershell
+docker compose run --rm --no-deps -e DNS_NAME=p1.lab.test client python /app/tools/smoke_test.py --count 6 --interval 1 --expect A,B,C,A,B,C
+```
+
+The client reports failed DNS or HTTP requests and continues the remaining
+checks. It exits with status 1 if any request or expected selection fails.

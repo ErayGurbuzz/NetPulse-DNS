@@ -1,4 +1,6 @@
 """Deterministic health-state tests without actual network traffic."""
+import pytest
+
 from netpulse_dns.config import Backend, ProbeSettings, Settings
 from netpulse_dns.prober import ProbeMeasurement, ProbeMonitor
 
@@ -89,3 +91,37 @@ def test_real_local_tcp_connect_and_http_health():
         finally:
             server.shutdown()
             thread.join(timeout=2)
+
+@pytest.mark.parametrize("status,body", [
+    (500, b'{"server":"A","status":"UP"}'),
+    (200, b'{"server":"B","status":"UP"}'),
+    (200, b'invalid json'),
+    (200, b'[]'),
+])
+def test_check_backend_rejects_invalid_http_health(status, body, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from netpulse_dns import prober
+
+    monkeypatch.setattr(prober.socket, "create_connection", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(prober._http, "open", lambda *a, **kw: nullcontext(
+        SimpleNamespace(status=status, read=lambda size: body)))
+    sample = prober.check_backend(Backend("A", "127.0.0.1"), ProbeSettings())
+    assert not sample.success
+    assert sample.tcp_connect_ms is None
+    assert sample.error.startswith("HTTP:")
+
+
+@pytest.mark.parametrize("stage", ["TCP", "HTTP"])
+def test_check_backend_timeout(stage, monkeypatch):
+    from contextlib import nullcontext
+    from netpulse_dns import prober
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(prober.socket, "create_connection", timeout if stage == "TCP" else lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(prober._http, "open", timeout)
+    sample = prober.check_backend(Backend("A", "127.0.0.1"), ProbeSettings())
+    assert not sample.success
+    assert sample.error.startswith(stage + ":")

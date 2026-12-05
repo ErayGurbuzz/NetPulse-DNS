@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import time
+from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from dnslib import DNSRecord, QTYPE, RCODE
@@ -36,11 +37,15 @@ def check_backend(ip: str, port: int) -> tuple[str, str]:
     return data["server"], data["status"]
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Verify DNS A answers and HTTP connectivity")
     parser.add_argument("--count", type=int, default=6)
     parser.add_argument("--interval", type=float, default=0.2)
-    args = parser.parse_args()
+    parser.add_argument("--expect", help="Comma-separated backend IDs, one per request")
+    args = parser.parse_args(argv)
+    expected = [item.strip() for item in args.expect.split(",")] if args.expect else None
+    if expected is not None and (len(expected) != args.count or not all(expected)):
+        parser.error("--expect must contain one backend ID per request")
     if args.count < 1 or args.interval < 0:
         parser.error("--count must be positive and --interval nonnegative")
 
@@ -50,15 +55,26 @@ def main():
     http_port = int(os.getenv("HTTP_PORT", "8000"))
     print(f"DNS: {host}:{port} | name: {name}", flush=True)
     print("No  Chosen IP        Backend  Health", flush=True)
+    failures = 0
     for index in range(1, args.count + 1):
-        ip = lookup(host, port, name)
-        backend, health = check_backend(ip, http_port)
-        if health != "UP":
-            raise RuntimeError(f"Backend {backend} returned unhealthy state: {health}")
-        print(f"{index:<3} {ip:<16} {backend:<8} {health}", flush=True)
+        ip = "-"
+        backend = "-"
+        try:
+            ip = lookup(host, port, name)
+            backend, health = check_backend(ip, http_port)
+            if health != "UP":
+                raise RuntimeError(f"Backend {backend} returned unhealthy state: {health}")
+            if expected is not None and backend != expected[index - 1]:
+                raise RuntimeError(f"Expected {expected[index - 1]}, got {backend}")
+            print(f"{index:<3} {ip:<16} {backend:<8} {health}", flush=True)
+        except (OSError, URLError, RuntimeError, ValueError, KeyError) as exc:
+            failures += 1
+            print(f"{index:<3} {ip:<16} {backend:<8} ERROR: {exc}", flush=True)
         if index < args.count:
             time.sleep(args.interval)
+    print(f"Summary: {args.count - failures}/{args.count} passed, {failures} failed", flush=True)
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

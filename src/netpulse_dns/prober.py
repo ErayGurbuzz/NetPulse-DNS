@@ -54,7 +54,7 @@ def check_backend(backend: Backend, settings: ProbeSettings) -> ProbeMeasurement
             if response.status != 200:
                 raise ValueError(f"HTTP status {response.status}")
             payload = json.loads(response.read(4096).decode("utf-8"))
-        if payload.get("status") != "UP" or payload.get("server") != backend.id:
+        if not isinstance(payload, dict) or payload.get("status") != "UP" or payload.get("server") != backend.id:
             raise ValueError("Unexpected HTTP health response")
     except (OSError, ValueError, KeyError) as exc:
         return ProbeMeasurement(False, error=f"HTTP: {exc}")
