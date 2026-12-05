@@ -7,7 +7,7 @@ import socketserver
 from threading import Lock
 from time import monotonic
 
-from dnslib import A, CLASS, DNSRecord, DNSError, QTYPE, RCODE, RR
+from dnslib import A, CLASS, DNSHeader, DNSRecord, DNSError, EDNS0, NS, QTYPE, RCODE, RR, SOA
 
 from .config import Settings, load_settings
 from .events import EventRecorder
@@ -31,11 +31,26 @@ class DNSResponder:
         if policy is not None:
             self.policies[settings.name] = policy
         self.ttl_strategies = {route.name: FixedTTL(route.ttl) for route in settings.routes}
+        self.zone = settings.zone
+        self.ns_name = "ns." + self.zone
+        self.existing_names = {self.zone, self.ns_name, *self.routes}
+        # Empty non-terminals also exist in a DNS zone.
+        for route_name in self.routes:
+            parent = route_name.split(".", 1)[1]
+            while parent != self.zone:
+                self.existing_names.add(parent)
+                parent = parent.split(".", 1)[1]
         self.monitor = monitor
         self.clock = clock
         self.recorder = recorder
         self._decision_locks = {name: Lock() for name in self.routes}
         self._last_answer = {}
+
+    def _soa(self):
+        return RR(self.zone, QTYPE.SOA, rclass=CLASS.IN,
+                  ttl=self.settings.negative_ttl,
+                  rdata=SOA(self.ns_name, "hostmaster." + self.zone,
+                            (1, 3600, 600, 86400, self.settings.negative_ttl)))
 
     def respond(self, payload: bytes, client: str = "unknown") -> bytes | None:
         try:
@@ -47,13 +62,48 @@ class DNSResponder:
         if query.header.qr:
             return None
 
-        reply = query.reply(aa=1, ra=0)
+        reply = DNSRecord(DNSHeader(id=query.header.id, qr=1, aa=0, ra=0,
+                                    rd=query.header.rd, opcode=query.header.opcode),
+                          questions=list(query.questions))
+        if query.header.opcode != 0:
+            reply.header.rcode = RCODE.NOTIMP
+            return reply.pack()
+        if len(query.questions) != 1:
+            reply.header.rcode = RCODE.FORMERR
+            return reply.pack()
+        opts = [rr for rr in query.ar if rr.rtype == QTYPE.OPT]
+        if len(opts) > 1 or any(str(rr.rname) != "." for rr in opts):
+            reply.header.rcode = RCODE.FORMERR
+            return reply.pack()
+        if opts:
+            # No EDNS options or DNSSEC data are implemented in this laboratory.
+            version = (opts[0].ttl >> 16) & 0xff
+            reply.add_ar(EDNS0(udp_len=1232, version=0, ext_rcode=1 if version else 0))
+            if version:
+                # BADVERS is extended RCODE 16: high bits in OPT, low bits zero.
+                return reply.pack()
         name = str(query.q.qname).rstrip(".").lower()
-        if name not in self.routes:
-            reply.header.rcode = RCODE.NXDOMAIN
-        elif query.q.qclass != CLASS.IN:
+        if query.q.qclass != CLASS.IN or not (name == self.zone or name.endswith("." + self.zone)):
             reply.header.rcode = RCODE.REFUSED
-        elif query.q.qtype == QTYPE.A:
+            return reply.pack()
+        reply.header.aa = 1
+        if query.q.qtype in (QTYPE.AXFR, QTYPE.IXFR):
+            reply.header.aa = 0
+            reply.header.rcode = RCODE.REFUSED
+        elif name not in self.existing_names:
+            reply.header.rcode = RCODE.NXDOMAIN
+            reply.add_auth(self._soa())
+        elif name == self.zone and query.q.qtype == QTYPE.SOA:
+            reply.add_answer(self._soa())
+        elif name == self.zone and query.q.qtype == QTYPE.NS:
+            reply.add_answer(RR(self.zone, QTYPE.NS, rclass=CLASS.IN,
+                                ttl=self.settings.negative_ttl, rdata=NS(self.ns_name)))
+            reply.add_ar(RR(self.ns_name, QTYPE.A, rclass=CLASS.IN,
+                            ttl=self.settings.negative_ttl, rdata=A(self.settings.nameserver_address)))
+        elif name == self.ns_name and query.q.qtype == QTYPE.A:
+            reply.add_answer(RR(self.ns_name, QTYPE.A, rclass=CLASS.IN,
+                                ttl=self.settings.negative_ttl, rdata=A(self.settings.nameserver_address)))
+        elif name in self.routes and query.q.qtype == QTYPE.A:
             with self._decision_locks[name]:
                 health = self.monitor.snapshot() if self.monitor is not None else {}
                 ctx = SelectionContext(self.settings.backends, health, self.clock(), name, client)
@@ -91,7 +141,8 @@ class DNSResponder:
                     if changed:
                         self.recorder.emit("selection_change", **fields)
         else:
-            # Known name, no record of this type: NOERROR and an empty answer.
+            # Known name, missing type: NOERROR/NODATA with negative-cache SOA.
+            reply.add_auth(self._soa())
             logger.info("query=%s type=%s unsupported", name, QTYPE.get(query.q.qtype, str(query.q.qtype)))
         return reply.pack()
 

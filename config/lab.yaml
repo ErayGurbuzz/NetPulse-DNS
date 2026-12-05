@@ -1,6 +1,9 @@
 # Fixed Docker-network addresses; the policy dynamically selects an A answer.
 dns:
   name: app.lab.test
+  zone: lab.test
+  nameserver_address: 172.29.123.10
+  negative_ttl: 5
   bind: 0.0.0.0
   port: 1053
   ttl: 5

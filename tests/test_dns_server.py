@@ -149,3 +149,78 @@ def test_dns_event_records_answer_changes_and_servfail():
     assert decisions[-1]["reason"] == "no_eligible_backend"
     assert decisions[-1]["ttl"] is None
     assert len([e for e in events if e["event_type"] == "selection_change"]) == 1
+
+
+def test_zone_metadata_and_nameserver_address():
+    responder = DNSResponder(load_settings(CONFIG))
+    def ask(name, kind):
+        return DNSRecord.parse(responder.respond(DNSRecord.question(name, kind).pack()))
+    soa = ask("lab.test", "SOA")
+    assert soa.header.aa and soa.header.rcode == RCODE.NOERROR
+    assert soa.rr[0].rtype == QTYPE.SOA
+    assert str(soa.rr[0].rname) == "lab.test."
+    ns = ask("lab.test", "NS")
+    assert str(ns.rr[0].rdata) == "ns.lab.test."
+    assert str(ns.ar[0].rdata) == "172.29.123.10"
+    assert str(ask("ns.lab.test", "A").rr[0].rdata) == "172.29.123.10"
+    assert ask("lab.test", "A").header.rcode == RCODE.NOERROR
+
+
+def test_negative_answers_include_zone_soa():
+    responder = DNSResponder(load_settings(CONFIG))
+    for name, kind, code in [("missing.lab.test", "A", RCODE.NXDOMAIN),
+                             ("app.lab.test", "AAAA", RCODE.NOERROR),
+                             ("lab.test", "A", RCODE.NOERROR)]:
+        answer = DNSRecord.parse(responder.respond(DNSRecord.question(name, kind).pack()))
+        assert answer.header.rcode == code and answer.header.aa
+        assert not answer.rr and len(answer.auth) == 1
+        assert answer.auth[0].rtype == QTYPE.SOA
+        assert str(answer.auth[0].rname) == "lab.test."
+        assert answer.auth[0].ttl == 5
+        assert answer.auth[0].rdata.times[-1] == 5
+
+
+def test_outside_zone_is_refused():
+    responder = DNSResponder(load_settings(CONFIG))
+    reply = DNSRecord.parse(responder.respond(DNSRecord.question("example.org", "A").pack()))
+    assert reply.header.rcode == RCODE.REFUSED and not reply.header.aa
+    assert not reply.rr and not reply.auth
+
+
+def test_unsupported_opcode_and_question_counts():
+    from dnslib import DNSHeader
+    responder = DNSResponder(load_settings(CONFIG))
+    query = DNSRecord.question("app.lab.test")
+    query.header.opcode = 2
+    answer = DNSRecord.parse(responder.respond(query.pack()))
+    assert answer.header.rcode == RCODE.NOTIMP
+    assert answer.header.opcode == 2
+    empty = DNSRecord(DNSHeader(id=42))
+    answer = DNSRecord.parse(responder.respond(empty.pack()))
+    assert answer.header.rcode == RCODE.FORMERR and answer.header.id == 42
+    multiple = DNSRecord.question("app.lab.test")
+    multiple.add_question(DNSRecord.question("p1.lab.test").q)
+    answer = DNSRecord.parse(responder.respond(multiple.pack()))
+    assert answer.header.rcode == RCODE.FORMERR
+
+
+def test_edns_version_and_duplicate_opt():
+    from dnslib import EDNS0
+    responder = DNSResponder(load_settings(CONFIG))
+    for version in (0, 1):
+        query = DNSRecord.question("p1.lab.test")
+        query.add_ar(EDNS0(udp_len=1232, version=version))
+        answer = DNSRecord.parse(responder.respond(query.pack()))
+        assert len(answer.ar) == 1 and answer.ar[0].rtype == QTYPE.OPT
+        opt = answer.ar[0]
+        assert (opt.ttl >> 16) & 255 == 0
+        assert opt.ttl >> 24 == version
+        assert answer.header.rcode == RCODE.NOERROR
+        assert bool(answer.rr) == (version == 0)
+    query = DNSRecord.question("p1.lab.test")
+    query.add_ar(EDNS0(udp_len=1232), EDNS0(udp_len=1232))
+    answer = DNSRecord.parse(responder.respond(query.pack()))
+    assert answer.header.rcode == RCODE.FORMERR
+    # Invalid EDNS requests must not consume a round-robin slot.
+    answer = DNSRecord.parse(responder.respond(DNSRecord.question("p1.lab.test").pack()))
+    assert str(answer.rr[0].rdata) == "172.29.123.12"

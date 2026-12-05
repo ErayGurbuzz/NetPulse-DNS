@@ -80,6 +80,9 @@ class Settings:
     p4: P4Settings = field(default_factory=P4Settings)
 
     names: tuple[NamedRoute, ...] = ()
+    zone: str | None = None
+    nameserver_address: str = "172.29.123.10"
+    negative_ttl: int = 5
 
     def __post_init__(self):
         if not self.name or "." not in self.name:
@@ -101,6 +104,15 @@ class Settings:
         names = [route.name for route in self.routes]
         if len(set(names)) != len(names):
             raise ValueError("DNS names must be unique")
+        zone = (self.zone or self.name.split(".", 1)[1]).rstrip(".").lower()
+        if not zone or any(not label for label in zone.split(".")):
+            raise ValueError("DNS zone must be nonempty")
+        object.__setattr__(self, "zone", zone)
+        IPv4Address(self.nameserver_address)
+        if not 0 <= self.negative_ttl <= 86400:
+            raise ValueError("Negative TTL must be between 0 and 86400 seconds")
+        if any(not name.endswith("." + zone) or name == "ns." + zone for name in names):
+            raise ValueError("Routing names must belong to the zone and cannot use its nameserver name")
 
     @property
     def routes(self) -> tuple[NamedRoute, ...]:
@@ -135,6 +147,9 @@ def from_mapping(data: dict[str, Any]) -> Settings:
         ttl=primary.ttl,
         policy=primary.policy,
         names=routes,
+        zone=dns.get("zone"),
+        nameserver_address=str(dns.get("nameserver_address", "172.29.123.10")),
+        negative_ttl=int(dns.get("negative_ttl", 5)),
         backends=tuple(Backend(str(row["id"]), str(row["address"])) for row in data["backends"]),
         p4=P4Settings(
             alpha=float(p4.get("alpha", 0.3)),

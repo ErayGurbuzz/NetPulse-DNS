@@ -54,3 +54,14 @@ def test_p4_parameters_are_validated():
     assert from_mapping({"dns": {"name": "app.lab.test", "policy": "p4"},
                          "backends": [{"id": "A", "address": "10.0.0.1"}],
                          "p4": {"alpha": 0.5, "hysteresis_fraction": 0.2}}).p4.alpha == 0.5
+
+
+def test_zone_configuration():
+    settings = load_settings(CONFIG)
+    assert settings.zone == "lab.test"
+    assert settings.nameserver_address == "172.29.123.10"
+    assert settings.negative_ttl == 5
+    for dns in ({"name": "app.lab.test", "zone": "example.org"},
+                {"name": "ns.lab.test"}, {"name": "app.lab.test", "negative_ttl": -1}):
+        with pytest.raises(ValueError):
+            from_mapping({"dns": dns, "backends": [{"id": "A", "address": "10.0.0.1"}]})

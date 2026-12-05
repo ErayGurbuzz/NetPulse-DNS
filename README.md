@@ -330,3 +330,18 @@ Initial answers are not counted as changes. The log is an intermediate input for
 future experiments, not a performance report. Logging is synchronous and its
 overhead should be measured during calibration. The current sequential probe
 round ID groups samples but does not imply simultaneous measurement.
+
+### DNS zone and negative answers
+
+The laboratory is authoritative for `dns.zone` (`lab.test`); the default zone
+for legacy configurations is the parent of `dns.name`. The zone apex returns
+SOA and NS records, and `ns.lab.test` resolves to the configured
+`dns.nameserver_address` (the DNS container, not an application backend).
+`dns.negative_ttl` controls the SOA TTL and MINIMUM for NXDOMAIN and NODATA
+(RFC 2308), independently of the routing TTL. Requests outside the zone are
+refused. EDNS version 0 is accepted with an empty response OPT; unsupported
+EDNS versions receive BADVERS. Unsupported opcodes receive NOTIMP.
+These metadata queries do not consume routing decisions. This is still a small
+UDP-only laboratory service, not a full authoritative DNS implementation;
+TCP transport, DNSSEC, zone transfers and general EDNS options are not supported.
+Resolver interoperability must be verified when the caching resolver is added.
