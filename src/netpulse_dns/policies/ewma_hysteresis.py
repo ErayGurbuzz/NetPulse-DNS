@@ -18,7 +18,7 @@ class EWMASteadyPolicy:
             raise ValueError("hysteresis_fraction must be in [0, 1)")
         self.hysteresis_fraction = hysteresis_fraction
         self._current_id: str | None = None
-        # DNS UDP handlers run in parallel threads; selection state is shared.
+        # Aynı DNS adının sorguları bu politika örneğindeki son seçimi paylaşır.
         self._lock = Lock()
 
     def select(self, candidates: Sequence[Backend], health: Mapping[str, BackendSnapshot] | None = None) -> Backend:
@@ -46,7 +46,7 @@ class EWMASteadyPolicy:
 
             incumbent_latency = snapshots[current.id].ewma_connect_ms
             best_latency = snapshots[best.id].ewma_connect_ms
-            # Strict comparison: a candidate must beat the incumbent by > h.
+            # Geçiş için adayın göreli EWMA iyileşmesi histerezis eşiğini aşmalıdır.
             if best.id != current.id and best_latency < incumbent_latency * (1 - self.hysteresis_fraction):
                 self._current_id = best.id
                 logger.info("selection_change policy=p4 from=%s to=%s reason=hysteresis "

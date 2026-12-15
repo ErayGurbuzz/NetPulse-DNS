@@ -1,21 +1,23 @@
-"""Background TCP/HTTP probes and consecutive-success/failure health state.
-
-TCP connect time is the duration of socket.create_connection(), not ICMP RTT,
-HTTP response time, or a measurement of backend application processing.
-"""
+"""TCP ve HTTP ölçümlerini toplar, sağlık durumunu tamamlanan turlarla günceller."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, replace
+import http.client
+import io
 import json
 import logging
+from math import ceil
 import socket
 from threading import Event, Lock, Thread
 from time import monotonic, perf_counter
-from typing import Callable
-from urllib.request import ProxyHandler, Request, build_opener
+from types import MappingProxyType
+from typing import Callable, Mapping
 
 from .config import Backend, ProbeSettings, Settings
+from .events import record_event
 
-logger = logging.getLogger("netpulse_dns.prober")
-_http = build_opener(ProxyHandler({}))
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,7 @@ class ProbeMeasurement:
     success: bool
     tcp_connect_ms: float | None = None
     error: str = ""
+    http_ttfb_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -34,10 +37,58 @@ class BackendSnapshot:
     ewma_connect_ms: float | None = None
     measured_at: float | None = None
     last_success_at: float | None = None
+    http_ttfb_ms: float | None = None
+    round_id: int | None = None
+    last_success_round_id: int | None = None
+    stale: bool = False
+
+
+@dataclass(frozen=True)
+class ProbeSample:
+    started_at: float
+    finished_at: float
+    measurement: ProbeMeasurement
+
+
+@dataclass(frozen=True)
+class ProbeRound:
+    round_id: int
+    scheduled_at: float
+    started_at: float
+    finished_at: float
+    samples: Mapping[str, ProbeSample]
+    snapshots: Mapping[str, BackendSnapshot]
+
+
+class _HTTPProbeReader(io.RawIOBase):
+    """HTTP ayrıştırıcısına okuma süresi bütçesini ve ilk baytı sağlayan soket akışı."""
+
+    def __init__(self, sock: socket.socket, deadline: float):
+        super().__init__()
+        self.sock = sock
+        self.deadline = deadline
+        self.first_byte_at: float | None = None
+
+    def makefile(self, mode):
+        return io.BufferedReader(self)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        # Parça parça gelen yanıtlar da HTTP aşamasının toplam süresine tabidir.
+        remaining = self.deadline - perf_counter()
+        if remaining <= 0:
+            raise TimeoutError("HTTP deadline exceeded")
+        self.sock.settimeout(remaining)
+        size = self.sock.recv_into(buffer)
+        if size and self.first_byte_at is None:
+            self.first_byte_at = perf_counter()
+        return size
 
 
 def check_backend(backend: Backend, settings: ProbeSettings) -> ProbeMeasurement:
-    """Time a TCP connect, then verify /health on a separate HTTP connection."""
+    """TCP el sıkışmasını ve ayrı bir bağlantıdaki HTTP /health yanıtını ölç."""
     start = perf_counter()
     try:
         with socket.create_connection((backend.address, settings.http_port), timeout=settings.timeout_seconds):
@@ -45,127 +96,185 @@ def check_backend(backend: Backend, settings: ProbeSettings) -> ProbeMeasurement
     except OSError as exc:
         return ProbeMeasurement(False, error=f"TCP: {exc}")
 
+    # HTTP bütçesi ikinci bağlantının kurulmasını, isteği ve sağlık gövdesini kapsar.
+    deadline = perf_counter() + settings.timeout_seconds
+    reader = None
+    error = ""
     try:
-        request = Request(
-            f"http://{backend.address}:{settings.http_port}/health",
-            headers={"User-Agent": "NetPulse-DNS-Prober"},
-        )
-        with _http.open(request, timeout=settings.timeout_seconds) as response:
-            if response.status != 200:
-                raise ValueError(f"HTTP status {response.status}")
-            payload = json.loads(response.read(4096).decode("utf-8"))
-        if not isinstance(payload, dict) or payload.get("status") != "UP" or payload.get("server") != backend.id:
-            raise ValueError("Unexpected HTTP health response")
-    except (OSError, ValueError, KeyError) as exc:
-        return ProbeMeasurement(False, error=f"HTTP: {exc}")
+        with closing(http.client.HTTPConnection(backend.address, settings.http_port,
+                                                timeout=settings.timeout_seconds)) as connection:
+            connection.connect()
+            request_started_at = perf_counter()
+            if request_started_at >= deadline:
+                raise TimeoutError("HTTP deadline exceeded")
+            connection.sock.settimeout(deadline - request_started_at)
+            connection.request("GET", "/health", headers={"User-Agent": "NetPulse-DNS-Prober",
+                                                          "Connection": "close"})
+            reader = _HTTPProbeReader(connection.sock, deadline)
+            # TTFB, isteğin gönderilmeye başlanmasından ilk yanıt baytına kadar geçer.
+            with http.client.HTTPResponse(reader) as response:
+                response.begin()
+                if response.status != 200:
+                    raise ValueError(f"HTTP status {response.status}")
+                body = response.read(4097)
+                if len(body) > 4096 or response.length not in (None, 0):
+                    raise ValueError("Oversized or incomplete HTTP health body")
+                payload = json.loads(body.decode("utf-8"))
+                if not isinstance(payload, dict) or payload.get("status") != "UP" or payload.get("server") != backend.id:
+                    raise ValueError("Unexpected HTTP health response")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        error = f"HTTP: {exc}"
 
-    return ProbeMeasurement(True, tcp_connect_ms=tcp_ms)
+    ttfb_ms = None
+    if reader is not None and reader.first_byte_at is not None:
+        ttfb_ms = (reader.first_byte_at - request_started_at) * 1000.0
+    return ProbeMeasurement(not error, tcp_ms, error, ttfb_ms)
 
 
 class ProbeMonitor:
-    """Probes independently of DNS requests; publishes consistent snapshots."""
+    """DNS sorgularından bağımsız ölçüm yapar ve turları tek parça halinde yayınlar."""
 
     def __init__(
         self,
         settings: Settings,
         checker: Callable[[Backend, ProbeSettings], ProbeMeasurement] = check_backend,
-        *, clock=monotonic, recorder=None,
+        *, clock=monotonic, recorder=None, observe: Callable[[ProbeRound], None] | None = None,
     ):
         self.settings = settings
         self._checker = checker
         self.clock = clock
         self.recorder = recorder
+        self._observe = observe
         self._lock = Lock()
-        self._states = {backend.id: BackendSnapshot() for backend in settings.backends}
+        self._round_lock = Lock()
+        self._history: deque[ProbeRound] = deque(maxlen=8)
+        self._initial_states = {backend.id: BackendSnapshot() for backend in settings.backends}
+        probe = settings.probe
+        # Ardışık hata eşiği için gereken turları ve TCP + HTTP zaman bütçesini hesaba kat.
+        self._max_sample_age = probe.k_fail * probe.interval_seconds + 2 * probe.timeout_seconds
         self._stop = Event()
         self._thread: Thread | None = None
-        self._round = 0
+
+    def history(self) -> tuple[ProbeRound, ...]:
+        """Son sekiz tamamlanmış turu eskiden yeniye döndür."""
+        with self._lock:
+            return tuple(self._history)
 
     def snapshot(self) -> dict[str, BackendSnapshot]:
+        """Karar anında güncelliğini yitirmiş başarılı ölçümleri uygunluk dışına al."""
         with self._lock:
-            return dict(self._states)
+            states = self._history[-1].snapshots if self._history else self._initial_states
+        now = self.clock()
+        return {
+            backend_id: replace(state, status="UNKNOWN", tcp_connect_ms=None, http_ttfb_ms=None,
+                                ewma_connect_ms=None, stale=True)
+            if state.status == "UP" and state.last_success_at is not None
+            and now - state.last_success_at >= self._max_sample_age else state
+            for backend_id, state in states.items()
+        }
 
-    def run_once(self) -> None:
-        """One complete measurement cycle; also useful for deterministic tests."""
-        self._round += 1
-        for backend in self.settings.backends:
-            try:
-                measurement = self._checker(backend, self.settings.probe)
-            except Exception as exc:
-                logger.exception("Unexpected probe error backend=%s", backend.id)
-                measurement = ProbeMeasurement(False, error=str(exc))
-            measured_at = self.clock()
+    def _sample(self, backend: Backend) -> ProbeSample:
+        started_at = self.clock()
+        try:
+            measurement = self._checker(backend, self.settings.probe)
+        except Exception as exc:
+            logger.exception("Beklenmeyen ölçüm hatası backend=%s", backend.id)
+            measurement = ProbeMeasurement(False, error=str(exc))
+        return ProbeSample(started_at, self.clock(), measurement)
+
+    def run_once(self, *, scheduled_at: float | None = None) -> ProbeRound:
+        """Her sunucu için bir görev çalıştır ve bütün sonuçlar gelince turu yayınla."""
+        with self._round_lock:
+            latest = self._history[-1] if self._history else None
+            previous = latest.snapshots if latest else self._initial_states
+            round_id = latest.round_id + 1 if latest else 1
+            started_at = self.clock()
+            if scheduled_at is None:
+                scheduled_at = started_at
+            with ThreadPoolExecutor(max_workers=len(self.settings.backends)) as pool:
+                samples = {backend.id: sample for backend, sample in zip(
+                    self.settings.backends, pool.map(self._sample, self.settings.backends))}
+            snapshots = {
+                backend_id: self._transition(previous[backend_id], sample, round_id)
+                for backend_id, sample in samples.items()
+            }
+            completed = ProbeRound(round_id, scheduled_at, started_at, self.clock(),
+                                   MappingProxyType(samples), MappingProxyType(snapshots))
+            # Aynı kilit, geçmişe eklemeyi ve yeni karar snapshot'ının görünürlüğünü birleştirir.
             with self._lock:
-                previous = self._states[backend.id]
-                updated = self._transition(previous, measurement)
-                updated = replace(
-                    updated, measured_at=measured_at,
-                    last_success_at=measured_at if measurement.success else previous.last_success_at,
-                )
-                self._states[backend.id] = updated
-                if self.recorder is not None:
-                    self.recorder.emit(
-                        "probe_sample", backend=backend.id, round_id=self._round,
-                        measured_at=measured_at, last_success_at=updated.last_success_at,
-                        success=measurement.success, tcp_connect_ms=measurement.tcp_connect_ms,
-                        retained_tcp_connect_ms=updated.tcp_connect_ms,
-                        ewma_connect_ms=updated.ewma_connect_ms, status=updated.status,
-                        consecutive_failures=updated.consecutive_failures,
-                        consecutive_successes=updated.consecutive_successes,
-                        error=measurement.error or None,
-                    )
-                    if updated.status != previous.status:
-                        self.recorder.emit(
-                            "health_change", backend=backend.id, round_id=self._round,
-                            measured_at=measured_at, previous_status=previous.status,
-                            status=updated.status,
-                        )
-            if updated.status != previous.status:
-                logger.info("health_change backend=%s %s->%s", backend.id, previous.status, updated.status)
-            logger.info(
-                "probe backend=%s status=%s success=%s tcp_connect_ms=%s ewma_ms=%s failures=%s successes=%s error=%s",
-                backend.id,
-                updated.status,
-                measurement.success,
-                f"{measurement.tcp_connect_ms:.3f}" if measurement.tcp_connect_ms is not None else "-",
-                f"{updated.ewma_connect_ms:.3f}" if updated.ewma_connect_ms is not None else "-",
-                updated.consecutive_failures,
-                updated.consecutive_successes,
-                measurement.error or "-",
-            )
+                self._history.append(completed)
+            if self._observe is not None:
+                try:
+                    self._observe(completed)
+                except Exception:
+                    logger.exception("Ölçüm turu işlenemedi round_id=%d", round_id)
+            self._record_round(completed, previous)
+            return completed
 
-    def _transition(self, state: BackendSnapshot, measurement: ProbeMeasurement) -> BackendSnapshot:
+    def _transition(self, state: BackendSnapshot, sample: ProbeSample, round_id: int) -> BackendSnapshot:
+        """Ardışık başarı ve hata sayaçlarını, son başarılı ölçümü ve EWMA'yı güncelle."""
         config = self.settings.probe
+        measurement = sample.measurement
         if measurement.success:
             successes = state.consecutive_successes + 1
-            # UNKNOWN becomes UP on the first success; DOWN requires k_rise.
-            status = "UP" if state.status == "UNKNOWN" or successes >= config.k_rise else state.status
-            # EWMA is updated exactly once per successful *probe*, never per DNS query.
-            # A recovering backend starts a fresh EWMA to avoid stale pre-failure samples.
+            # UNKNOWN ilk başarıda UP olur. DOWN durumundan dönüş için k_rise gerekir.
+            status = "UP" if state.status != "DOWN" or successes >= config.k_rise else "DOWN"
             ewma = None
             if status == "UP" and measurement.tcp_connect_ms is not None:
-                previous = state.ewma_connect_ms if state.status == "UP" else None
+                # Yeni örneğin payı alfa. Uzun aradan veya arızadan sonra yeni seri başlar.
+                previous = state.ewma_connect_ms
+                if state.last_success_at is not None and sample.finished_at - state.last_success_at >= self._max_sample_age:
+                    previous = None
                 alpha = self.settings.p4.alpha
                 ewma = (measurement.tcp_connect_ms if previous is None else
                         alpha * measurement.tcp_connect_ms + (1 - alpha) * previous)
             return BackendSnapshot(
-                status=status,
-                tcp_connect_ms=measurement.tcp_connect_ms,
-                consecutive_failures=0,
+                status=status, tcp_connect_ms=measurement.tcp_connect_ms,
                 consecutive_successes=successes if status == "DOWN" else 0,
-                ewma_connect_ms=ewma,
+                ewma_connect_ms=ewma, measured_at=sample.finished_at, last_success_at=sample.finished_at,
+                http_ttfb_ms=measurement.http_ttfb_ms, round_id=round_id, last_success_round_id=round_id,
             )
 
         failures = state.consecutive_failures + 1
         status = "DOWN" if failures >= config.k_fail else state.status
-        return BackendSnapshot(
-            status=status,
-            # Keep most recent successful measurement during a transient failure.
-            tcp_connect_ms=state.tcp_connect_ms,
-            consecutive_failures=failures if status != "DOWN" else 0,
-            consecutive_successes=0,
-            ewma_connect_ms=state.ewma_connect_ms if status == "UP" else None,
+        # Başarısız örnek, eşik dolana kadar elde tutulan başarılı değerlerin yerine geçmez.
+        return replace(
+            state, status=status, consecutive_failures=failures if status != "DOWN" else 0,
+            consecutive_successes=0, ewma_connect_ms=state.ewma_connect_ms if status == "UP" else None,
+            measured_at=sample.finished_at, round_id=round_id,
         )
+
+    def _record_round(self, completed: ProbeRound, previous: Mapping[str, BackendSnapshot]) -> None:
+        """Ham ölçümleri, sağlık geçişlerini ve turun zaman sınırlarını kaydet."""
+        for backend_id, sample in completed.samples.items():
+            state = completed.snapshots[backend_id]
+            measurement = sample.measurement
+            previous_status = previous[backend_id].status
+            logger.info("probe round_id=%d backend=%s status=%s success=%s tcp_connect_ms=%s "
+                        "http_ttfb_ms=%s ewma_ms=%s error=%s", completed.round_id, backend_id, state.status,
+                        measurement.success, measurement.tcp_connect_ms, measurement.http_ttfb_ms,
+                        state.ewma_connect_ms, measurement.error or "-")
+            if state.status != previous_status:
+                logger.info("health_change backend=%s %s->%s", backend_id, previous_status, state.status)
+            if self.recorder is None:
+                continue
+            record_event(
+                self.recorder, "probe_sample", backend=backend_id, round_id=completed.round_id,
+                started_at=sample.started_at, measured_at=sample.finished_at, finished_at=sample.finished_at,
+                last_success_at=state.last_success_at, last_success_round_id=state.last_success_round_id,
+                success=measurement.success, tcp_connect_ms=measurement.tcp_connect_ms,
+                http_ttfb_ms=measurement.http_ttfb_ms, retained_tcp_connect_ms=state.tcp_connect_ms,
+                retained_http_ttfb_ms=state.http_ttfb_ms, ewma_connect_ms=state.ewma_connect_ms,
+                status=state.status, consecutive_failures=state.consecutive_failures,
+                consecutive_successes=state.consecutive_successes, error=measurement.error or None,
+            )
+            if state.status != previous_status:
+                record_event(self.recorder, "health_change", backend=backend_id, round_id=completed.round_id,
+                             measured_at=sample.finished_at, previous_status=previous_status, status=state.status)
+        if self.recorder is not None:
+            record_event(self.recorder, "probe_round", round_id=completed.round_id,
+                         scheduled_at=completed.scheduled_at, started_at=completed.started_at,
+                         finished_at=completed.finished_at, sample_count=len(completed.samples))
 
     def start(self) -> None:
         if self._thread is not None:
@@ -176,8 +285,21 @@ class ProbeMonitor:
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=self.settings.probe.timeout_seconds * len(self.settings.backends) * 2 + 1)
+            self._thread.join(timeout=2 * self.settings.probe.timeout_seconds + 1)
 
     def _run(self) -> None:
-        while not self._stop.wait(self.settings.probe.interval_seconds):
-            self.run_once()
+        if self._stop.is_set():
+            return
+        interval = self.settings.probe.interval_seconds
+        history = self.history()
+        latest = history[-1] if history else self.run_once()
+        deadline = latest.scheduled_at + interval
+        while not self._stop.is_set():
+            now = self.clock()
+            # Tur uzadığında kaçırılan zaman dilimlerini atla, birikmiş turları peş peşe çalıştırma.
+            if deadline < now:
+                deadline += ceil((now - deadline) / interval) * interval
+            if self._stop.wait(max(0, deadline - now)):
+                break
+            self.run_once(scheduled_at=deadline)
+            deadline += interval

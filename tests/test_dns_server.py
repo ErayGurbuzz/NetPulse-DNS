@@ -122,6 +122,58 @@ def test_named_policies_have_independent_state_and_ttl():
     assert ask("p2.lab.test").header.rcode == RCODE.SERVFAIL
 
 
+def test_stale_round_is_ineligible_for_health_policies_but_not_p1():
+    from netpulse_dns.prober import ProbeMeasurement, ProbeMonitor
+
+    settings = load_settings(CONFIG)
+    now, value = 0.0, 10.0
+    monitor = ProbeMonitor(settings, checker=lambda b, s: ProbeMeasurement(True, value, http_ttfb_ms=5),
+                           clock=lambda: now)
+    monitor.run_once()
+    responder = DNSResponder(settings, monitor=monitor, clock=lambda: now)
+
+    def ask(policy):
+        return DNSRecord.parse(responder.respond(DNSRecord.question(f"{policy}.lab.test", "A").pack()))
+
+    now = 5.9
+    assert all(ask(policy).header.rcode == RCODE.NOERROR for policy in ("p2", "p3", "p4"))
+    now = 6.0
+    assert all(ask(policy).header.rcode == RCODE.SERVFAIL for policy in ("p2", "p3", "p4"))
+    assert [str(ask("p1").rr[0].rdata) for _ in range(3)] == [b.address for b in settings.backends]
+    stale = monitor.snapshot()["A"]
+    assert stale.stale and stale.tcp_connect_ms is stale.http_ttfb_ms is stale.ewma_connect_ms is None
+    assert monitor.history()[-1].snapshots["A"].status == "UP"
+
+    value = 30.0
+    monitor.run_once()
+    assert ask("p4").header.rcode == RCODE.NOERROR
+    assert monitor.snapshot()["A"].ewma_connect_ms == 30.0
+
+
+def test_named_p4_routes_keep_independent_incumbents():
+    from dataclasses import replace
+    from netpulse_dns.config import NamedRoute, P4Settings
+    from netpulse_dns.prober import ProbeMeasurement, ProbeMonitor
+
+    config = load_settings(CONFIG)
+    settings = replace(config, policy="p4", names=(NamedRoute("p4.lab.test", "p4"),),
+                       p4=P4Settings(alpha=1))
+    readings = {"A": 40, "B": 43, "C": 80}
+    monitor = ProbeMonitor(settings, checker=lambda b, s: ProbeMeasurement(True, readings[b.id]))
+    responder = DNSResponder(settings, monitor=monitor)
+
+    def ask(name):
+        reply = DNSRecord.parse(responder.respond(DNSRecord.question(name, "A").pack()))
+        return str(reply.rr[0].rdata)
+
+    monitor.run_once()
+    assert ask("app.lab.test") == settings.backends[0].address
+    readings["B"] = 38
+    monitor.run_once()
+    assert ask("p4.lab.test") == settings.backends[1].address
+    assert ask("app.lab.test") == settings.backends[0].address
+
+
 def test_dns_event_records_answer_changes_and_servfail():
     import io
     import json

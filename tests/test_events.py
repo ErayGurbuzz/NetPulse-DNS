@@ -36,10 +36,9 @@ def test_probe_timestamps_distinguish_retained_measurement():
                         ttl=5, backends=(Backend("A", "127.0.0.1"),))
     samples = iter([ProbeMeasurement(True, 12.0), ProbeMeasurement(False, error="timeout"),
                     ProbeMeasurement(False, error="timeout")])
-    times = iter([1.0, 2.0, 3.0])
     monitor = ProbeMonitor(settings, checker=lambda b, s: next(samples),
-                           clock=lambda: next(times), recorder=recorder)
-    for _ in range(3):
+                           clock=lambda: now, recorder=recorder)
+    for now in (1.0, 2.0, 3.0):
         monitor.run_once()
     state = monitor.snapshot()["A"]
     assert state.measured_at == 3.0
@@ -51,3 +50,39 @@ def test_probe_timestamps_distinguish_retained_measurement():
     assert [e["tcp_connect_ms"] for e in probes] == [12.0, None, None]
     assert probes[1]["retained_tcp_connect_ms"] == 12.0
     assert [e["status"] for e in events if e["event_type"] == "health_change"] == ["UP", "DOWN"]
+
+
+def test_recorder_failure_does_not_stop_background_prober(caplog):
+    from threading import Event
+    from netpulse_dns.config import ProbeSettings
+
+    recorded = Event()
+
+    class FailingStream(io.StringIO):
+        def write(self, line):
+            event = json.loads(line)
+            if event["round_id"] == 1:
+                raise OSError("Disk full")
+            super().write(line)
+            if event["event_type"] == "probe_round":
+                recorded.set()
+
+    stream = FailingStream()
+    settings = Settings("app.lab.test", "127.0.0.1", 1053, 5, (Backend("A", "127.0.0.1"),),
+                        probe=ProbeSettings(interval_seconds=0.05))
+    monitor = ProbeMonitor(settings, checker=lambda b, s: ProbeMeasurement(True, 1.5, http_ttfb_ms=4.5),
+                           recorder=EventRecorder(stream))
+    monitor.start()
+    try:
+        assert recorded.wait(3)
+    finally:
+        monitor.stop()
+    assert "Disk full" in caplog.text
+    assert [r.round_id for r in monitor.history()][:2] == [1, 2]
+    sample, completed = read_events(stream)[:2]
+    assert sample["event_type"] == "probe_sample"
+    assert completed["event_type"] == "probe_round"
+    assert sample["round_id"] == completed["round_id"] == sample["last_success_round_id"] == 2
+    assert sample["tcp_connect_ms"] == 1.5
+    assert sample["http_ttfb_ms"] == sample["retained_http_ttfb_ms"] == 4.5
+    assert completed["started_at"] <= sample["started_at"] <= sample["finished_at"] <= completed["finished_at"]

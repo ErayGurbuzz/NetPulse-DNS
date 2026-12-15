@@ -8,7 +8,7 @@ NetPulse-DNS, kontrollü bir Docker laboratuvarında DNS A yanıtları aracılı
 
 - Üç bağımsız HTTP backend (`app-a`, `app-b`, `app-c`).
 - UDP 1053 üzerinden `app.lab.test` için A kaydı üreten Python DNS servisi.
-- DNS sorgularından bağımsız çalışan **prober**: her backend için TCP bağlantı süresi ve HTTP `/health` kontrolü.
+- DNS sorgularından bağımsız çalışan **prober**: paralel ve atomik ölçüm turları, TCP bağlantı süresi, HTTP TTFB ve `/health` doğrulaması.
 - Erişilebilirlik durum makinesi: `UNKNOWN`, `UP`, `DOWN`; `k_fail` ardışık başarısızlıkta DOWN, `k_rise` ardışık başarıda DOWN'dan UP'a dönüş.
 - **P1:** Sağlık durumuna bakmadan Round Robin.
 - **P2:** Yalnızca UP sunucular arasında Round Robin.
@@ -17,7 +17,7 @@ NetPulse-DNS, kontrollü bir Docker laboratuvarında DNS A yanıtları aracılı
 - `tc netem` ile backend çıkış trafiğine kontrollü gecikme, jitter ve paket kaybı ekleme (`tools/netem.ps1`).
 - DNS + HTTP istemci doğrulaması ve otomatik testler.
 
-**Henüz geliştirilmedi:** P5 (EWMA + uyarlanabilir histerezis), önbellek çözümleyicisi ve E1–E5 ölçüm altyapısı. Bu parçalar aynı projeye eklenecek.
+**Henüz geliştirilmedi:** P5 (CUSUM), P6 (tahmine dayalı, risk ve TTL farkındalıklı yönlendirme), önbellek çözümleyicisi ve E1–E5 deneyleri.
 
 ## Mimari
 
@@ -31,7 +31,9 @@ NetPulse-DNS, kontrollü bir Docker laboratuvarında DNS A yanıtları aracılı
    +------ doğrudan HTTP -------------> A / B / C backend
 ```
 
-Prober her backend'e belirli aralıklarla bağlanır. **Ölçtüğü gecikme TCP bağlantısının kurulma süresidir; ICMP ping RTT veya HTTP yanıt süresi değildir.** HTTP `/health` isteği ayrı bir erişilebilirlik kontrolüdür. Prober ölçümleri DNS sorgusu geldikçe başlatılmaz; arka planda güncel tutulur.
+Prober her turda bütün sunucuları paralel ölçer. Tur başlangıçları monotonik saate göre planlanır. Önceki tur bir zaman dilimine taşarsa kaçırılan başlangıç atlanır. DNS, yeni tur tamamlanana kadar önceki turun snapshot'ını kullanır. Bellekte son sekiz tamamlanmış tur tutulur ve `observe(round)` geri çağrısı her tamamlanmış tur için bir kez çalışabilir.
+
+TCP ölçümü ilk bağlantının kurulma süresidir. HTTP TTFB, ikinci bağlantı kurulduktan sonra `/health` isteğinin gönderilmeye başlanması ile ilk yanıt baytının alınması arasındaki süredir. HTTP zaman aşımı ikinci bağlantı, istek ve gövde okuması için ortak bir bütçedir. Sağlık başarısı için HTTP 200, geçerli JSON ve beklenen sunucu kimliği gerekir. P3 ve P4, TCP değerini kullanır.
 
 ## Gereksinimler
 
@@ -94,6 +96,8 @@ probe:
 
 Başlangıçta sunucu durumu UNKNOWN'dur; ilk başarılı kontrolde UP yapılır. UP olan sunucu 2 art arda başarısız kontrolün ardından DOWN olur. DOWN sunucu 2 art arda başarılı kontrolden sonra yeniden UP olur. Bütün sunucular kullanılamazsa **P2, P3 ve P4 SERVFAIL** yanıtı üretir; hiçbir IP uydurulmaz. P1 sağlık durumuna bakmaz.
 
+Son başarılı ölçümün yaşı `k_fail × interval_seconds + 2 × timeout_seconds` sınırına ulaştığında (varsayılan 6 saniye), ilgili UP snapshot karar için UNKNOWN sayılır ve gecikmeleri temizlenir. Ham geçmiş korunur. Uzun aradan sonraki ilk başarılı TCP ölçümü yeni bir EWMA başlatır.
+
 ## P2: erişilebilirlik farkındalıklı Round Robin
 
 PowerShell'de DNS konteynerinin politika seçimini değiştir:
@@ -136,11 +140,13 @@ P3, güncel UP sunucuların son **başarılı TCP bağlantı sürelerine** göre
 
 ## P4: EWMA ve sabit histerezis
 
-P4 sunucu seçiminde ham son TCP ölçümü yerine, prober'ın her başarılı kontrolünde bir kez hesaplanan **EWMA** değerini kullanır:
+P4 sunucu seçiminde prober'ın başarılı TCP örneklerinden hesapladığı **EWMA** değerini kullanır:
 
 `S(t) = alpha * x(t) + (1-alpha) * S(t-1)`
 
 İlk başarılı ölçüm başlangıç EWMA değeri olarak alınır. Varsayılan `alpha=0.3` ve `hysteresis_fraction=0.10` değerleri `config/lab.yaml` içinden ayarlanabilir. Bu değerler deney başlangıç parametreleridir, optimize edildikleri iddia edilmez. Seçili sunucu A yerine yeni aday B ancak `EWMA_B < (1-h) * EWMA_A` olduğunda seçilir. Küçük bir avantaj seçim değiştirmez. A DOWN olduğunda ise bu koşul beklenmez; sağlık durumunda UP olan bir başka sunucu seçilir. Bütün sunucular DOWN ise SERVFAIL verilir. DNS sorgularının sıklığı EWMA'nın güncelleme sıklığını etkilemez.
+
+Yeni EWMA değerleri tur tamamlandığında birlikte görünür. Histerezis kararı her DNS adı için ayrı olarak sorgu anında değerlendirilir. P1 ve P2 sayaçları sorgu başına ilerler.
 
 Önce `NETPULSE_POLICY=p4` etkinleştirip yalnızca DNS servisini yeniden oluşturabilirsin:
 
@@ -327,9 +333,12 @@ reason label currently identifies the selection rule, not its internal branch.
 `selection_change` means a change in successive DNS answers for the same name
 (including transitions to/from SERVFAIL), not migration of a client connection.
 Initial answers are not counted as changes. The log is an intermediate input for
-future experiments, not a performance report. Logging is synchronous and its
-overhead should be measured during calibration. The current sequential probe
-round ID groups samples but does not imply simultaneous measurement.
+future experiments. `probe_round` stores the scheduled start, actual start and
+finish times. Match it to the `probe_sample` and `dns_decision` events by
+`run_id` and `round_id`. Each sample includes TCP connect, HTTP TTFB and
+its monotonic time range. An HTTP error can still have a TCP time or TTFB.
+`last_success_round_id` identifies measurements retained across a transient failure.
+Logging errors are reported to the service log and measurements continue.
 
 ### DNS zone and negative answers
 

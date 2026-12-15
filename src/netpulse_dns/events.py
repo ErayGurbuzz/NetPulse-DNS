@@ -1,9 +1,21 @@
 """Thread-safe JSON Lines event stream for laboratory measurements."""
 from datetime import datetime, timezone
 import json
+import logging
 from threading import Lock
 from time import monotonic
 from uuid import uuid4
+
+
+logger = logging.getLogger(__name__)
+
+
+def record_event(recorder, event_type, **fields):
+    """Kayıt hatasını görünür kıl, ölçüm döngüsünü ve DNS yanıtını sürdür."""
+    try:
+        recorder.emit(event_type, **fields)
+    except Exception:
+        logger.exception("Olay kaydı yazılamadı: %s", event_type)
 
 
 class EventRecorder:

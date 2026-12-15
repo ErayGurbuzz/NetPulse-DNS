@@ -1,6 +1,7 @@
 """Read and validate the laboratory configuration."""
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -27,8 +28,9 @@ class ProbeSettings:
     k_rise: int = 2
 
     def __post_init__(self):
-        if self.interval_seconds <= 0 or self.timeout_seconds <= 0:
-            raise ValueError("Probe interval and timeout must be positive")
+        times = (self.interval_seconds, self.timeout_seconds)
+        if any(not isfinite(value) or value <= 0 for value in times):
+            raise ValueError("Probe interval and timeout must be positive and finite")
         if not 1 <= self.http_port <= 65535:
             raise ValueError("Probe HTTP port must be between 1 and 65535")
         if self.k_fail < 1 or self.k_rise < 1:

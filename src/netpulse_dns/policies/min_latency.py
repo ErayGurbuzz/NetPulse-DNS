@@ -19,5 +19,5 @@ class MinLatencyPolicy:
         ]
         if not eligible:
             raise NoHealthyBackendError("No UP backend with measured TCP latency is available")
-        # Stable list order breaks ties; no EWMA or hysteresis in P3.
+        # Eşit TCP sürelerinde yapılandırmadaki sunucu sırası sonucu belirler.
         return min(eligible, key=lambda backend: snapshots[backend.id].tcp_connect_ms)

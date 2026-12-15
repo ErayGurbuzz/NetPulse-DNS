@@ -10,7 +10,7 @@ from time import monotonic
 from dnslib import A, CLASS, DNSHeader, DNSRecord, DNSError, EDNS0, NS, QTYPE, RCODE, RR, SOA
 
 from .config import Settings, load_settings
-from .events import EventRecorder
+from .events import EventRecorder, record_event
 from .policies import SelectionContext, create_routing_policy
 from .prober import ProbeMonitor
 from .ttl import FixedTTL
@@ -34,7 +34,7 @@ class DNSResponder:
         self.zone = settings.zone
         self.ns_name = "ns." + self.zone
         self.existing_names = {self.zone, self.ns_name, *self.routes}
-        # Empty non-terminals also exist in a DNS zone.
+        # Rotası olmayan ara adlar da bölgede bulunur ve NODATA yanıtı alabilir.
         for route_name in self.routes:
             parent = route_name.split(".", 1)[1]
             while parent != self.zone:
@@ -76,11 +76,11 @@ class DNSResponder:
             reply.header.rcode = RCODE.FORMERR
             return reply.pack()
         if opts:
-            # No EDNS options or DNSSEC data are implemented in this laboratory.
+            # Laboratuvar, EDNS0 isteğine seçenek içermeyen bir OPT kaydıyla yanıt verir.
             version = (opts[0].ttl >> 16) & 0xff
             reply.add_ar(EDNS0(udp_len=1232, version=0, ext_rcode=1 if version else 0))
             if version:
-                # BADVERS is extended RCODE 16: high bits in OPT, low bits zero.
+                # BADVERS (16) için genişletilmiş hata değeri OPT kaydına yazılır.
                 return reply.pack()
         name = str(query.q.qname).rstrip(".").lower()
         if query.q.qclass != CLASS.IN or not (name == self.zone or name.endswith("." + self.zone)):
@@ -104,6 +104,7 @@ class DNSResponder:
             reply.add_answer(RR(self.ns_name, QTYPE.A, rclass=CLASS.IN,
                                 ttl=self.settings.negative_ttl, rdata=A(self.settings.nameserver_address)))
         elif name in self.routes and query.q.qtype == QTYPE.A:
+            # Her adın politikası ve yanıt geçmişi kendi kilidiyle korunur.
             with self._decision_locks[name]:
                 health = self.monitor.snapshot() if self.monitor is not None else {}
                 ctx = SelectionContext(self.settings.backends, health, self.clock(), name, client)
@@ -131,17 +132,18 @@ class DNSResponder:
                     fields = dict(
                         name=name, policy=self.routes[name].policy, client=client,
                         query_id=query.header.id, decision_at=ctx.now,
+                        round_id=next((state.round_id for state in health.values()), None),
                         backend=decision.backend_id, previous_backend=previous,
                         ttl=decision.ttl, reason=decision.reason, meta=dict(decision.meta),
                         selection_changed=changed,
                         rcode=RCODE.get(reply.header.rcode),
                     )
-                    self.recorder.emit("dns_decision", **fields,
-                                       snapshots={key: asdict(value) for key, value in health.items()})
+                    record_event(self.recorder, "dns_decision", **fields,
+                                 snapshots={key: asdict(value) for key, value in health.items()})
                     if changed:
-                        self.recorder.emit("selection_change", **fields)
+                        record_event(self.recorder, "selection_change", **fields)
         else:
-            # Known name, missing type: NOERROR/NODATA with negative-cache SOA.
+            # Bilinen adda istenen kayıt türü yoksa NOERROR ve negatif önbellek için SOA dön.
             reply.add_auth(self._soa())
             logger.info("query=%s type=%s unsupported", name, QTYPE.get(query.q.qtype, str(query.q.qtype)))
         return reply.pack()
@@ -168,7 +170,11 @@ def main():
     if override:
         settings = replace(settings, policy=override.strip().lower())
     event_path = os.environ.get("NETPULSE_EVENT_LOG")
-    event_file = open(event_path, "a", encoding="utf-8", buffering=1) if event_path else nullcontext(None)
+    try:
+        event_file = open(event_path, "a", encoding="utf-8", buffering=1) if event_path else nullcontext(None)
+    except OSError:
+        logger.exception("Olay dosyası açılamadı: %s", event_path)
+        event_file = nullcontext(None)
     with event_file as stream:
         recorder = EventRecorder(stream, run_id=os.environ.get("NETPULSE_RUN_ID")) if stream else None
         _serve(settings, recorder)
@@ -176,7 +182,7 @@ def main():
 
 def _serve(settings, recorder):
     monitor = ProbeMonitor(settings, recorder=recorder)
-    # Initial health state is determined before DNS accepts queries.
+    # DNS sorgularını kabul etmeden önce ilk tam ölçüm turunu yayınla.
     monitor.run_once()
     monitor.start()
     responder = DNSResponder(settings, monitor=monitor, recorder=recorder)

@@ -25,16 +25,15 @@ ROUNDS = (
 def decision_trace(name, rounds=ROUNDS, queries_per_round=2):
     settings = Settings(name="app.lab.test", bind="127.0.0.1", port=1053,
                         ttl=5, backends=BACKENDS, policy=name)
-    samples = iter(value for row in rounds for value in row)
-
     def checker(backend, probe_settings):
-        value = next(samples)
+        value = samples[backend.id]
         return ProbeMeasurement(value is not None, value)
 
     monitor = ProbeMonitor(settings, checker=checker)
     policy = create_policy(name)
     trace = []
-    for _ in rounds:
+    for readings in rounds:
+        samples = dict(zip((backend.id for backend in BACKENDS), readings))
         monitor.run_once()
         row = []
         for _ in range(queries_per_round):

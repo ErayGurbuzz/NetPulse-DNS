@@ -10,16 +10,15 @@ from test_policy_characterization import BACKENDS, ROUNDS, decision_trace
 @pytest.mark.parametrize('name', policy_names())
 def test_runtime_contract_preserves_decisions(name):
     settings = Settings('app.lab.test', '127.0.0.1', 1053, 5, BACKENDS, policy=name)
-    values = iter(value for row in ROUNDS for value in row)
-
     def checker(backend, probe_settings):
-        value = next(values)
+        value = samples[backend.id]
         return ProbeMeasurement(value is not None, value)
 
     monitor = ProbeMonitor(settings, checker=checker)
     policy = create_routing_policy(name)
     trace = []
-    for index, _ in enumerate(ROUNDS):
+    for index, readings in enumerate(ROUNDS):
+        samples = dict(zip((backend.id for backend in BACKENDS), readings))
         monitor.run_once()
         row = []
         for _ in range(2):

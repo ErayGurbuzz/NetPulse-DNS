@@ -16,6 +16,7 @@ class RoundRobinPolicy:
         if not candidates:
             raise ValueError("At least one candidate backend is required")
         with self._lock:
+            # Sayaç her sorguda ilerler. Mod işlemi listenin sonunda başa döner.
             backend = candidates[self._position % len(candidates)]
             self._position += 1
         return backend
