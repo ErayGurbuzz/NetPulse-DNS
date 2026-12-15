@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
+analysis = ["matplotlib>=3.8,<4"]
 
 [project.scripts]
 netpulse-dns = "netpulse_dns.dns_server:main"

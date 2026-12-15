@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NetPulse-DNS · Canlı izleme</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #172d43; --muted: #4e6379; --line: #d8e1e9; --paper: #fff;
+      --surface: #f2f5f8; --a: #315b92; --b: #0a7166; --c: #ad422b;
+      font: 15px/1.5 "Segoe UI", system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: var(--surface); }
+    ::selection { background: #c5e0ef; color: var(--ink); }
+    .frame { width: min(1120px, calc(100% - 48px)); margin-inline: auto; }
+    header { background: #122b46; color: #fff; }
+    header .frame { min-height: 74px; display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+    header p, h1, h2, p { margin: 0; }
+    .brand { font-size: 1.13rem; font-weight: 750; letter-spacing: -.02em; }
+    .status { color: #d1e5f3; font-size: .88rem; text-align: right; }
+    main { padding-block: 32px 52px; }
+    h1 { font-size: 1.7rem; letter-spacing: -.025em; }
+    h2 { font-size: 1.07rem; }
+    .intro { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 16px; }
+    .sub, .empty { color: var(--muted); font-size: .89rem; }
+    .panel { background: var(--paper); border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
+    .panel-head { padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .chart-panel, .columns, .events { margin-top: 18px; }
+    .columns { display: grid; grid-template-columns: minmax(0, .82fr) minmax(0, 1.18fr); gap: 18px; align-items: start; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    th, td { padding: 9px 12px; border-top: 1px solid var(--line); text-align: left; white-space: nowrap; }
+    th { font-size: .78rem; color: var(--muted); background: #f8fafc; }
+    td { font-size: .88rem; }
+    .num { text-align: right; }
+    td:first-child, th:first-child { padding-left: 20px; }
+    td:last-child, th:last-child { padding-right: 20px; }
+    .state { font-weight: 700; }
+    .up { color: var(--b); } .down { color: var(--c); }
+    .segmented { display: flex; gap: 4px; }
+    button { font: inherit; font-size: .83rem; border: 1px solid var(--line); color: var(--ink); background: #fff;
+             padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+    button:hover { background: #eef4f9; }
+    button[aria-pressed="true"] { background: #dceaf7; border-color: #aac3dd; font-weight: 650; }
+    :focus-visible { outline: 2px solid #2e659d; outline-offset: 3px; }
+    .chart { margin: 0 14px 12px; }
+    canvas { display: block; width: 100%; height: 192px; }
+    .legend { display: flex; padding: 0 20px 12px; gap: 18px; color: var(--muted); font-size: .82rem; }
+    .legend span { display: flex; align-items: center; gap: 6px; }
+    .swatch { width: 19px; border-top: 3px solid; }
+    .choice { margin: 0 20px 14px; color: var(--muted); font-size: .9rem; }
+    .choice strong { color: var(--ink); }
+    tr.selected td { background: #eaf4f1; font-weight: 650; }
+    .empty { padding: 12px 20px; }
+    @media (max-width: 735px) {
+      .frame { width: calc(100% - 24px); }
+      .columns { grid-template-columns: 1fr; }
+      main { padding-top: 22px; }
+      td, th { padding-inline: 8px; }
+      td:first-child, th:first-child { padding-left: 12px; }
+      td:last-child, th:last-child { padding-right: 12px; }
+      .panel-head { padding-inline: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <header><div class="frame">
+    <p class="brand">NetPulse-DNS</p>
+    <p class="status" id="connection" role="status">DNS olay kaynağına bağlanılıyor</p>
+  </div></header>
+  <main class="frame">
+    <div class="intro"><h1>Canlı izleme</h1><p class="sub" id="round">İlk ölçüm turu bekleniyor</p></div>
+    <section class="panel" aria-labelledby="backends-title">
+      <div class="panel-head"><h2 id="backends-title">Sunucu sağlığı</h2></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Sunucu</th><th>Durum</th><th class="num">TCP (ms)</th><th class="num">HTTP TTFB (ms)</th></tr></thead>
+        <tbody id="backends"></tbody>
+      </table></div>
+    </section>
+    <section class="panel chart-panel" aria-labelledby="chart-title">
+      <div class="panel-head">
+        <h2 id="chart-title">Son ölçüm turları</h2>
+        <div class="segmented" role="group" aria-label="Gecikme ölçümü">
+          <button type="button" data-metric="tcp_connect_ms" aria-pressed="false">TCP</button>
+          <button type="button" data-metric="http_ttfb_ms" aria-pressed="true">HTTP TTFB</button>
+        </div>
+      </div>
+      <div class="chart"><canvas id="chart" role="img" aria-label="A, B ve C zaman serisi"></canvas></div>
+      <div class="legend" aria-hidden="true">
+        <span><i class="swatch" style="border-color:var(--a)"></i>A</span>
+        <span><i class="swatch" style="border-color:var(--b);border-top-style:dashed"></i>B</span>
+        <span><i class="swatch" style="border-color:var(--c);border-top-style:dotted"></i>C</span>
+      </div>
+    </section>
+    <div class="columns">
+      <section class="panel" aria-labelledby="decisions-title">
+        <div class="panel-head"><h2 id="decisions-title">Son DNS kararları</h2></div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Politika</th><th>Sunucu</th><th class="num">TTL (sn)</th><th class="num">Saat</th></tr></thead>
+          <tbody id="decisions"></tbody>
+        </table></div>
+        <p class="empty" id="decisions-empty">Kararlar, ilgili alan adı sorgulandığında görünür.</p>
+      </section>
+      <section class="panel" aria-labelledby="p6-title">
+        <div class="panel-head"><h2 id="p6-title">P6 aday maliyetleri</h2></div>
+        <p class="choice" id="p6-choice">p6.lab.test için ilk karar bekleniyor.</p>
+        <div class="table-wrap"><table id="cost-table" hidden>
+          <thead><tr><th>Sunucu</th><th class="num">TTL (sn)</th><th class="num">Tahmin (ms)</th>
+          <th class="num">Belirsizlik (ms)</th><th class="num">Toplam J (ms)</th></tr></thead>
+          <tbody id="costs"></tbody>
+        </table></div>
+      </section>
+    </div>
+    <section class="panel events" aria-labelledby="events-title">
+      <div class="panel-head"><h2 id="events-title">Son olaylar</h2></div>
+      <div class="table-wrap"><table id="event-table" hidden>
+        <thead><tr><th>Saat</th><th>Kaynak</th><th>Değişim</th></tr></thead>
+        <tbody id="events"></tbody>
+      </table></div>
+      <p class="empty" id="events-empty">Bu süreçte yönlendirme veya sağlık değişimi bekleniyor.</p>
+    </section>
+  </main>
+  <script>
+    const el = id => document.getElementById(id);
+    const backends = ["A", "B", "C"];
+    const series = ["#315b92", "#0a7166", "#ad422b"];
+    const number = new Intl.NumberFormat("tr-TR", {maximumFractionDigits: 2});
+    const clock = new Intl.DateTimeFormat("tr-TR", {hour: "2-digit", minute: "2-digit", second: "2-digit"});
+    const fmt = value => value == null ? "—" : number.format(value);
+    const timeLabel = value => value ? clock.format(new Date(value)) : "—";
+    const reasonLabels = {
+      minimum_cache_horizon_cost: "En düşük önbellek ufku maliyeti",
+      short_ttl_warmup: "Başlangıç için kısa TTL",
+      no_eligible_backend: "Uygun sunucu bulunamadı"
+    };
+    let state = null;
+    let metric = "http_ttfb_ms";
+
+    function table(id, data, numeric, selected = -1) {
+      const rows = data.map((values, index) => {
+        const tr = document.createElement("tr");
+        if (index === selected) tr.className = "selected";
+        values.forEach((value, column) => {
+          const td = document.createElement("td");
+          td.textContent = value;
+          if (numeric.includes(column)) td.className = "num";
+          if (id === "backends" && column === 1) td.classList.add("state", value.toLowerCase());
+          tr.append(td);
+        });
+        return tr;
+      });
+      el(id).replaceChildren(...rows);
+    }
+
+    function draw() {
+      const canvas = el("chart");
+      const {width, height} = canvas.getBoundingClientRect();
+      if (!width || !height) return;
+      const scale = window.devicePixelRatio || 1;
+      canvas.width = Math.round(width * scale);
+      canvas.height = Math.round(height * scale);
+      const ctx = canvas.getContext("2d");
+      ctx.scale(scale, scale);
+      ctx.font = "12px Segoe UI, system-ui, sans-serif";
+      ctx.fillStyle = "#4e6379";
+      const samples = state?.samples ?? [];
+      const valid = samples.filter(row => Number.isFinite(row[metric]));
+      if (!valid.length) {
+        ctx.fillText("Bu ölçüm için veri bekleniyor.", 20, 44);
+        return;
+      }
+      const first = Math.min(...samples.map(row => row.measured_at));
+      const last = Math.max(...samples.map(row => row.measured_at));
+      const span = Math.max(1, last - first);
+      const peak = Math.max(.1, ...valid.map(row => row[metric]));
+      const step = 10 ** Math.floor(Math.log10(peak));
+      const maximum = Math.ceil(peak / step) * step;
+      const left = 51, right = width - 12, top = 19, bottom = height - 29;
+      for (let index = 0; index <= 4; index++) {
+        const y = bottom - index * (bottom - top) / 4;
+        ctx.strokeStyle = "#d8e1e9";
+        ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+        ctx.fillText(fmt(maximum * index / 4), 6, y + 4);
+      }
+      ctx.fillText("ms", left, 12);
+      ctx.fillText("−" + fmt(span) + " sn", left, height - 8);
+      ctx.fillText("Son tur", right - 39, height - 8);
+      backends.forEach((key, index) => {
+        const points = samples.filter(row => row.backend === key).sort((a, b) => a.measured_at - b.measured_at);
+        let connected = false;
+        ctx.strokeStyle = series[index]; ctx.lineWidth = 2;
+        ctx.setLineDash([[], [7, 4], [2, 4]][index]);
+        ctx.beginPath();
+        for (const row of points) {
+          if (!Number.isFinite(row[metric])) { connected = false; continue; }
+          const x = left + (row.measured_at - first) / span * (right - left);
+          const y = bottom - row[metric] / maximum * (bottom - top);
+          if (connected) ctx.lineTo(x, y);
+          else { ctx.moveTo(x, y); ctx.lineTo(x + 1, y); }
+          connected = true;
+        }
+        ctx.stroke();
+      });
+    }
+
+    function render() {
+      const samples = state?.samples ?? [];
+      const round = state?.round;
+      el("round").textContent = round ? "Tur " + round.round_id + " · " + timeLabel(round.timestamp_utc)
+                                       : "İlk ölçüm turu bekleniyor";
+      table("backends", backends.map(key => {
+        const row = samples.find(s => s.backend === key && s.round_id === round?.round_id);
+        return [key, row?.status ?? "UNKNOWN", fmt(row?.tcp_connect_ms), fmt(row?.http_ttfb_ms)];
+      }), [2, 3]);
+      const decisions = state?.decisions ?? {};
+      table("decisions", Array.from({length: 6}, (_, i) => {
+        const d = decisions["p" + (i + 1) + ".lab.test"];
+        return ["P" + (i + 1), d ? (d.backend ?? d.rcode) : "—", fmt(d?.ttl), timeLabel(d?.timestamp_utc)];
+      }), [2, 3]);
+      el("decisions-empty").hidden = Object.keys(decisions).length > 0;
+      const p6 = decisions["p6.lab.test"];
+      const costs = p6?.meta?.candidates ?? [];
+      el("p6-choice").textContent = p6 ? [p6.backend ?? p6.rcode, p6.ttl == null ? null : fmt(p6.ttl) + " sn",
+                                         reasonLabels[p6.reason] ?? p6.reason].filter(Boolean).join(" · ")
+                                       : "p6.lab.test için ilk karar bekleniyor.";
+      el("cost-table").hidden = !costs.length;
+      table("costs", costs.map(row => [row.backend, fmt(row.ttl), fmt(row.mean_ms),
+                                        fmt(row.uncertainty_ms), fmt(row.cost_ms)]), [1, 2, 3, 4],
+            costs.findIndex(row => row.backend === p6?.backend && row.ttl === p6?.ttl));
+      const events = state?.events ?? [];
+      el("event-table").hidden = !events.length;
+      el("events-empty").hidden = events.length > 0;
+      table("events", events.map(event => event.event_type === "health_change"
+        ? [timeLabel(event.timestamp_utc), "Sunucu " + event.backend, event.previous_status + " → " + event.status]
+        : [timeLabel(event.timestamp_utc), event.name, (event.previous_backend ?? "SERVFAIL") + " → " + (event.backend ?? "SERVFAIL")]), []);
+      draw();
+    }
+
+    document.querySelectorAll("[data-metric]").forEach(button => button.addEventListener("click", () => {
+      metric = button.dataset.metric;
+      document.querySelectorAll("[data-metric]").forEach(other => other.setAttribute("aria-pressed", other === button));
+      el("chart").setAttribute("aria-label", button.textContent + " · A, B ve C zaman serisi");
+      draw();
+    }));
+    new ResizeObserver(draw).observe(el("chart"));
+    async function refresh() {
+      try {
+        const response = await fetch("/api/state", {cache: "no-store"});
+        if (!response.ok) throw new Error("Olay kaynağına erişilemiyor");
+        state = await response.json();
+        const age = state.round ? (Date.parse(state.read_at) - Date.parse(state.round.timestamp_utc)) / 1000 : null;
+        el("connection").textContent = state.archive ? "Kayıt görüntüleniyor" :
+          age == null ? "Ölçüm bekleniyor" : age > 8 ? "Ölçüm akışı gecikiyor" : "Canlı · " + timeLabel(state.read_at);
+        render();
+      } catch {
+        el("connection").textContent = "Bağlantı kesildi · son görüntü korunuyor";
+      } finally {
+        setTimeout(refresh, 3000);
+      }
+    }
+    render();
+    refresh();
+  </script>
+</body>
+</html>

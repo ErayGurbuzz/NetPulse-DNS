@@ -270,7 +270,22 @@ python tools/experiment.py all
 
 `all` yerine `stable`, `jitter`, `near`, `gradual`, `step`, `outage`, `gray` veya `ttl` kullanılabilir. `--routes` sorgulanacak adları seçer. Her senaryo temiz önbellek ve yeni politika durumuyla başlar. İstemci her DNS yanıtındaki IP'ye yeni bir HTTP bağlantısı kurar. Senaryo komutları yalnızca iş yükünü ve ağ koşullarını etkiler. `gray` senaryosu A'nın HTTP yanıtına 200 ms ekler ve TCP bağlantısı kurulabilir kalır.
 
-`results/experiment-*/` altında istemci sonuçları, müdahale zamanları ve yetkili DNS olayları saklanır. İstemci kaydında DNS yanıt kodu ve kalan TTL, seçilen IP, HTTP sunucu kimliği, DNS ve HTTP süreleri ile hata alanı bulunur. Yetkili DNS kaydındaki son `run_id`, ilgili senaryonun sürecini ayırır. Süresi dolmamış bir resolver kaydı, yetkili DNS yeni bir sunucu seçse de istemciyi önceki IP'ye gönderebilir.
+`results/experiment-*/` altında istemci sonuçları, müdahale zamanları ve yetkili DNS olayları saklanır. İstemci kaydı kalan TTL, seçilen IP, gerçek HTTP sunucu kimliği, DNS ve HTTP süreleri ile hataları içerir. Yetkili DNS kaydı senaryonun `run_id` değerine göre dışa aktarılır. Süresi dolmamış bir resolver kaydı, yetkili DNS yeni bir sunucu seçse de istemciyi önceki IP'ye gönderebilir.
+
+### Nihai karşılaştırmayı yeniden üretme
+
+```powershell
+python tools/experiment.py all --interval 1.25 --http-timeout 1 `
+  --seeds 104729 130363 155921 `
+  --routes p1.lab.test p2.lab.test p3.lab.test p4.lab.test p5.lab.test p6.lab.test `
+    p4-fixed.lab.test p4-rule.lab.test p5-rule.lab.test p6-fixed.lab.test
+python -m pip install -e ".[analysis]"
+python tools/analyze.py "results/experiment-<tarih>-<kimlik>"
+```
+
+Çalıştırıcı, ilk koşudan önce planı ve DNS/Unbound yapılandırmalarını sonuç dizinine kopyalar. Her tohum sekiz senaryoyu baştan çalıştırır. Tohum dalgalanma senaryosundaki NetEm rastgeleliğine uygulanır. `ttl` senaryosu sabit 30 saniyelik P4 adını da sorgular. Docker'ın gerçek durma ve başlama zamanları, sağlık turu ve istemci zamanlarından ayrı kaydedilir.
+
+`analysis/` altındaki CSV'ler koşu ve senaryo sonuçlarını, havuzlanmış sonuçları, TTL dağılımını, arıza zamanlarını ve P6–P4 kural TTL eşleşmelerini içerir. HTTP ortalama, medyan ve P95 yalnızca başarılı HTTP sürelerinden hesaplanır. Resolver isabetleri, aynı DNS adı ve istemci sorgu zaman penceresinde yetkili sorgu görülmeyen başarılı DNS yanıtlarından hesaplanır. P1/P2 sunucu değişim sayıları doğal Round Robin adımlarını içerir.
 
 ### P5 ve P6 kararları
 
@@ -281,6 +296,10 @@ P6, düzey-Kalman filtresinde yeni ölçüm gelmeden önce varyansa `q Δt` ekle
 P6, `τ ∈ {5, 10, 15, 30} s` için `J = μ + λ√(P + qτ/2) + rτ/2 + c_q/τ` maliyetini en aza indirir. `λ = 1` ve `c_q = 60 ms·s`. `r` son performans sapması ve ardışık hatalardan elde edilen ms/s cinsinden risk göstergesidir. Her maliyet terimi ms cinsindendir. Üç başarılı ölçümü olan bir aday bulunana kadar en hızlı gözlem ve kısa TTL ile başlanır. Karar JSONL'sinde aday çiftlerin maliyetleri ve seçim gerekçesi bulunur. Parametreler `config/lab.yaml` içindedir.
 
 Adil karşılaştırma için `p4-fixed`, `p4-rule`, `p5-rule`, `p6-fixed` ve `p6` adları aynı HTTP TTFB örneklerini kullanır. Kural tabanlı TTL, dört başarılı ve kararlı turda 30 saniye, diğer koşullarda 5 saniye verir. `p6-fixed` sunucuları yalnızca 5 saniye ufkunda karşılaştırır. `p4-ttl30` sabit 30 saniyelik ek karşılaştırmadır. `p3.lab.test` ve `p4.lab.test` TCP tabanlı seçimlerini sürdürür.
+
+## Canlı izleme
+
+Compose servisleri çalışırken `python tools/dashboard.py` komutunu çalıştır ve [yerel izleme ekranını](http://127.0.0.1:8088) aç. Ekran, DNS konteynerinin olay kaydını okur ve kendi DNS sorgularını üretmez. Politika kararları ilgili adlar sorgulandıkça görünür. `--log <dosya.jsonl>` seçeneğiyle dışa aktarılmış ölçümler de incelenebilir.
 
 ## Proje yapısı
 
@@ -305,6 +324,9 @@ NetPulse-DNS/
 ├── services/backend/app.py       Backend HTTP uygulaması
 ├── tools/
 │   ├── smoke_test.py             Uçtan uca DNS + HTTP kontrolü
+│   ├── experiment.py             Tekrarlı NetEm deneyleri
+│   ├── analyze.py                CSV ve akademik grafikler
+│   ├── dashboard.py / .html      Yerel izleme
 │   └── netem.ps1                 Ağ koşulları uygulama/sıfırlama
 ├── tests/                       Otomatik birim testleri
 └── pyproject.toml                Paket tanımı ve bağımlılıklar
@@ -336,8 +358,8 @@ For example, query the independent P1 name from the Docker client:
 docker compose run --rm --no-deps -e DNS_NAME=p1.lab.test client python /app/tools/smoke_test.py --count 6
 ```
 
-Named policies are a foundation for shadow evaluation, not yet a synchronized
-experiment runner. Under load, shared backends can influence all policies.
+The experiment client queries independent names at the same nominal rate.
+Under load, shared backends can influence all policies.
 
 ### Structured event log
 
@@ -356,7 +378,7 @@ Records have a schema version, sequence number, UTC timestamp and monotonic time
 measurement; a failed sample is not a new latency observation. `health_change`
 records state transitions. `dns_decision` records each configured IN A question,
 including SERVFAIL, the policy reason label, TTL and the snapshots used. The
-reason label currently identifies the selection rule, not its internal branch.
+reason label identifies the selection rule or the branch reported by P5/P6.
 `selection_change` means a change in successive DNS answers for the same name
 (including transitions to/from SERVFAIL), not migration of a client connection.
 Initial answers are not counted as changes. The log is an intermediate input for
