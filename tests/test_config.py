@@ -31,7 +31,7 @@ def test_policy_configuration():
     assert settings.probe.k_fail == 2
     assert settings.probe.k_rise == 2
     with pytest.raises(ValueError, match="Unsupported policy"):
-        from_mapping({"dns": {"name": "app.lab.test", "policy": "p5"},
+        from_mapping({"dns": {"name": "app.lab.test", "policy": "p7"},
                       "backends": [{"id": "A", "address": "10.0.0.1"}]})
 
 

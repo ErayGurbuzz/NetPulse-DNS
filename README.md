@@ -14,10 +14,12 @@ NetPulse-DNS, kontrollü bir Docker laboratuvarında DNS A yanıtları aracılı
 - **P2:** Yalnızca UP sunucular arasında Round Robin.
 - **P3:** UP sunucular arasında en düşük *son başarılı TCP connect süresi*.
 - **P4:** Her başarılı prober ölçümünde EWMA ile yumuşatılmış TCP connect süresi ve **sabit histerezis** kullanarak kararlı sunucu seçimi. Seçili sunucu DOWN olduğunda eşik beklenmeden diğer çalışan sunucuya geçilir.
+- **P5:** Eşzamanlı HTTP TTFB farklarını standartlaştırıp biriktiren CUSUM.
+- **P6:** HTTP TTFB tahmini ve önbellek ufku maliyetine göre sunucu ile TTL'yi birlikte seçer.
 - `tc netem` ile backend çıkış trafiğine kontrollü gecikme, jitter ve paket kaybı ekleme (`tools/netem.ps1`).
 - DNS + HTTP istemci doğrulaması ve otomatik testler.
 
-**Henüz geliştirilmedi:** P5 (CUSUM), P6 (tahmine dayalı, risk ve TTL farkındalıklı yönlendirme), önbellek çözümleyicisi ve E1–E5 deneyleri.
+Kısa laboratuvar senaryoları işlevsel doğrulama içindir. Nihai performans karşılaştırması için tekrarlı deneyler ve parametre kalibrasyonu gerekir.
 
 ## Mimari
 
@@ -191,7 +193,7 @@ Deney sonunda netem'i temizle:
 
 ```powershell
 .\tools\netem.ps1 -Action reset
-``` **Bu test P4'ün çalışma kontrolüdür, P4 ve P5 için resmi karşılaştırma değildir.** P5/E1–E5 için zaman damgalı deney altyapısı henüz eklenecektir.
+```
 
 ## Kontrollü ağ koşulları (`tc netem`)
 
@@ -255,6 +257,31 @@ Remove-Item Env:NETPULSE_POLICY -ErrorAction SilentlyContinue
 docker compose down
 ```
 
+## Unbound ve otomatik deneyler
+
+Yetkili DNS, Windows'ta `127.0.0.1:1053/UDP` adresinde çalışır. Unbound `127.0.0.1:1153` üzerinden UDP/TCP sorgularını kabul eder. `lab.test` bölgesini yetkili DNS'e iletir ve gelen TTL'yi geri sayar. `prefetch` ve `serve-expired` kapalıdır. [Unbound yapılandırması](https://unbound.docs.nlnetlabs.nl/en/latest/manpages/unbound.conf.html)
+
+```powershell
+docker compose --profile tools build
+docker compose up -d --wait
+docker compose run --rm --no-deps -e DNS_HOST=unbound -e DNS_NAME=p6.lab.test client
+python tools/experiment.py all
+```
+
+`all` yerine `stable`, `jitter`, `near`, `gradual`, `step`, `outage`, `gray` veya `ttl` kullanılabilir. `--routes` sorgulanacak adları seçer. Her senaryo temiz önbellek ve yeni politika durumuyla başlar. İstemci her DNS yanıtındaki IP'ye yeni bir HTTP bağlantısı kurar. Senaryo komutları yalnızca iş yükünü ve ağ koşullarını etkiler. `gray` senaryosu A'nın HTTP yanıtına 200 ms ekler ve TCP bağlantısı kurulabilir kalır.
+
+`results/experiment-*/` altında istemci sonuçları, müdahale zamanları ve yetkili DNS olayları saklanır. İstemci kaydında DNS yanıt kodu ve kalan TTL, seçilen IP, HTTP sunucu kimliği, DNS ve HTTP süreleri ile hata alanı bulunur. Yetkili DNS kaydındaki son `run_id`, ilgili senaryonun sürecini ayırır. Süresi dolmamış bir resolver kaydı, yetkili DNS yeni bir sunucu seçse de istemciyi önceki IP'ye gönderebilir.
+
+### P5 ve P6 kararları
+
+P5, her tur ve alternatif için `d = TTFB_mevcut − TTFB_aday` farkını kullanır. Önceki sekiz tura bakar ve en az üç eşzamanlı çiftten ölçek çıkarır. `σ = max(1 ms, std(d_geçmiş))`, `z = clip(d/σ, −3, 3)` ve `C = max(0, C + z − 0,5)`. `C > 5` olduğunda en yüksek birikime sahip adaya geçer ve birikimleri sıfırlar. Mevcut sunucu uygunluğunu kaybederse sağlıklı alternatife doğrudan geçer.
+
+P6, düzey-Kalman filtresinde yeni ölçüm gelmeden önce varyansa `q Δt` ekler. `K = P⁻/(P⁻ + R)`, `μ = μ + K(x − μ)` ve `P = (1 − K)P⁻`. `R = 4 ms²`. Süreç varyansı `q`, peş peşe TTFB değişimlerinden uyarlanır ve 1–2500 ms²/s aralığına sınırlandırılır.
+
+P6, `τ ∈ {5, 10, 15, 30} s` için `J = μ + λ√(P + qτ/2) + rτ/2 + c_q/τ` maliyetini en aza indirir. `λ = 1` ve `c_q = 60 ms·s`. `r` son performans sapması ve ardışık hatalardan elde edilen ms/s cinsinden risk göstergesidir. Her maliyet terimi ms cinsindendir. Üç başarılı ölçümü olan bir aday bulunana kadar en hızlı gözlem ve kısa TTL ile başlanır. Karar JSONL'sinde aday çiftlerin maliyetleri ve seçim gerekçesi bulunur. Parametreler `config/lab.yaml` içindedir.
+
+Adil karşılaştırma için `p4-fixed`, `p4-rule`, `p5-rule`, `p6-fixed` ve `p6` adları aynı HTTP TTFB örneklerini kullanır. Kural tabanlı TTL, dört başarılı ve kararlı turda 30 saniye, diğer koşullarda 5 saniye verir. `p6-fixed` sunucuları yalnızca 5 saniye ufkunda karşılaştırır. `p4-ttl30` sabit 30 saniyelik ek karşılaştırmadır. `p3.lab.test` ve `p4.lab.test` TCP tabanlı seçimlerini sürdürür.
+
 ## Proje yapısı
 
 ```text
@@ -298,10 +325,10 @@ Birim testleri Docker ağını taklit etmez; kodun seçim ve durum geçişlerini
 
 `dns.names` can define additional DNS names with independent policy instances.
 Each entry has `name`, `policy`, optional `ttl` (defaults to `dns.ttl`), and
-`ttl_strategy: fixed`. The existing `dns.name` / `dns.policy` fields remain
+`ttl_strategy` (fixed, rule or P6 decision). The existing `dns.name` / `dns.policy` fields remain
 supported; if `dns.name` is omitted, the first entry becomes the primary name.
-`NETPULSE_POLICY` overrides only the primary name. All names share probe data,
-not policy state. Only fixed TTL is implemented at present.
+`NETPULSE_POLICY` overrides only the primary name. Each name has independent
+policy state and uses the shared probe data.
 
 For example, query the independent P1 name from the Docker client:
 
@@ -353,7 +380,6 @@ EDNS versions receive BADVERS. Unsupported opcodes receive NOTIMP.
 These metadata queries do not consume routing decisions. This is still a small
 UDP-only laboratory service, not a full authoritative DNS implementation;
 TCP transport, DNSSEC, zone transfers and general EDNS options are not supported.
-Resolver interoperability must be verified when the caching resolver is added.
 
 ### Checking an expected DNS selection sequence
 

@@ -4,7 +4,7 @@ from typing import Mapping, Protocol, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..config import Backend
-    from ..prober import BackendSnapshot
+    from ..prober import BackendSnapshot, ProbeRound
 
 
 @dataclass(frozen=True)
@@ -14,6 +14,7 @@ class SelectionContext:
     now: float
     name: str = ''
     client: str = 'unknown'
+    rounds: Sequence['ProbeRound'] = ()
 
 
 @dataclass(frozen=True)

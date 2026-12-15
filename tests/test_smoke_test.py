@@ -41,3 +41,21 @@ def test_http_failure_does_not_stop_remaining_requests(smoke, monkeypatch, capsy
     output = capsys.readouterr().out
     assert "127.0.0.2" in output and "127.0.0.3" in output
     assert "2/3 passed, 1 failed" in output
+
+
+def test_measurement_keeps_cached_ip_and_ttl_on_http_failure(smoke, monkeypatch):
+    from http.client import IncompleteRead
+    from dnslib import A, DNSRecord, RR
+
+    reply = DNSRecord.question("p6.lab.test").reply()
+    reply.add_answer(RR("p6.lab.test", ttl=9, rdata=A("127.0.0.1")))
+    monkeypatch.setattr(smoke, "query_dns", lambda *args: reply)
+
+    def interrupted(ip, port):
+        raise IncompleteRead(b"")
+
+    monkeypatch.setattr(smoke, "check_backend", interrupted)
+    result = smoke.measure_request("unbound", 1053, "p6.lab.test", 8000)
+    assert (result["ip"], result["ttl"], result["rcode"]) == ("127.0.0.1", 9, "NOERROR")
+    assert result["backend"] is None and result["error"].startswith("HTTP:")
+    assert result["dns_ms"] >= 0 and result["http_ms"] >= 0

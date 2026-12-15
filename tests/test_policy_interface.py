@@ -7,7 +7,7 @@ from netpulse_dns.prober import ProbeMeasurement, ProbeMonitor
 from test_policy_characterization import BACKENDS, ROUNDS, decision_trace
 
 
-@pytest.mark.parametrize('name', policy_names())
+@pytest.mark.parametrize('name', ('p1', 'p2', 'p3', 'p4'))
 def test_runtime_contract_preserves_decisions(name):
     settings = Settings('app.lab.test', '127.0.0.1', 1053, 5, BACKENDS, policy=name)
     def checker(backend, probe_settings):

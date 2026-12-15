@@ -13,7 +13,7 @@ from .config import Settings, load_settings
 from .events import EventRecorder, record_event
 from .policies import SelectionContext, create_routing_policy
 from .prober import ProbeMonitor
-from .ttl import FixedTTL
+from .ttl import DecisionTTL, FixedTTL, RuleTTL
 
 logger = logging.getLogger("netpulse_dns")
 
@@ -25,12 +25,18 @@ class DNSResponder:
         self.settings = settings
         self.routes = {route.name: route for route in settings.routes}
         self.policies = {
-            route.name: create_routing_policy(route.policy, hysteresis_fraction=settings.p4.hysteresis_fraction)
+            route.name: create_routing_policy(
+                route.policy, hysteresis_fraction=settings.p4.hysteresis_fraction, metric=route.metric or "tcp",
+                settings=settings, fixed_ttl=route.ttl if route.ttl_strategy == "fixed" else None,
+            )
             for route in settings.routes
         }
         if policy is not None:
             self.policies[settings.name] = policy
-        self.ttl_strategies = {route.name: FixedTTL(route.ttl) for route in settings.routes}
+        self.ttl_strategies = {
+            route.name: {"fixed": FixedTTL(route.ttl), "rule": RuleTTL(), "decision": DecisionTTL()}[route.ttl_strategy]
+            for route in settings.routes
+        }
         self.zone = settings.zone
         self.ns_name = "ns." + self.zone
         self.existing_names = {self.zone, self.ns_name, *self.routes}
@@ -45,6 +51,11 @@ class DNSResponder:
         self.recorder = recorder
         self._decision_locks = {name: Lock() for name in self.routes}
         self._last_answer = {}
+        if monitor is not None:
+            for policy_instance in self.policies.values():
+                observe = getattr(policy_instance, "observe", None)
+                if observe is not None:
+                    monitor.subscribe(observe)
 
     def _soa(self):
         return RR(self.zone, QTYPE.SOA, rclass=CLASS.IN,
@@ -106,14 +117,18 @@ class DNSResponder:
         elif name in self.routes and query.q.qtype == QTYPE.A:
             # Her adın politikası ve yanıt geçmişi kendi kilidiyle korunur.
             with self._decision_locks[name]:
-                health = self.monitor.snapshot() if self.monitor is not None else {}
-                ctx = SelectionContext(self.settings.backends, health, self.clock(), name, client)
-                decision = self.policies[name].select(ctx)
+                route = self.routes[name]
+                view = (self.monitor.routing_view(include_history=route.ttl_strategy == "rule")
+                        if self.monitor is not None else nullcontext(({}, ())))
+                with view as (health, history):
+                    ctx = SelectionContext(self.settings.backends, health, self.clock(), name, client, history)
+                    decision = self.policies[name].select(ctx)
+                    if decision.backend_id is not None:
+                        decision = replace(decision, ttl=self.ttl_strategies[name].ttl_for(ctx, decision))
                 if decision.backend_id is None:
                     reply.header.rcode = RCODE.SERVFAIL
                     logger.warning("query=%s type=A result=SERVFAIL reason=no_eligible_backend client=%s", name, client)
                 else:
-                    decision = replace(decision, ttl=self.ttl_strategies[name].ttl_for(ctx, decision))
                     backend = next(b for b in self.settings.backends if b.id == decision.backend_id)
                     reply.add_answer(
                         RR(
@@ -131,6 +146,8 @@ class DNSResponder:
                     self._last_answer[name] = decision.backend_id
                     fields = dict(
                         name=name, policy=self.routes[name].policy, client=client,
+                        ttl_strategy=route.ttl_strategy,
+                        metric=route.metric or ("ttfb" if route.policy in ("p5", "p6") else "tcp"),
                         query_id=query.header.id, decision_at=ctx.now,
                         round_id=next((state.round_id for state in health.values()), None),
                         backend=decision.backend_id, previous_backend=previous,
@@ -167,8 +184,8 @@ def main():
     path = os.environ.get("NETPULSE_CONFIG", "config/lab.yaml")
     settings = load_settings(path)
     override = os.environ.get("NETPULSE_POLICY")
-    if override:
-        settings = replace(settings, policy=override.strip().lower())
+    if override and (policy := override.strip().lower()) != settings.policy:
+        settings = replace(settings, policy=policy, ttl_strategy="decision" if policy == "p6" else "fixed", metric=None)
     event_path = os.environ.get("NETPULSE_EVENT_LOG")
     try:
         event_file = open(event_path, "a", encoding="utf-8", buffering=1) if event_path else nullcontext(None)

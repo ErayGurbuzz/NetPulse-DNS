@@ -1,7 +1,7 @@
 """TCP ve HTTP ölçümlerini toplar, sağlık durumunu tamamlanan turlarla günceller."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 import http.client
 import io
@@ -9,7 +9,7 @@ import json
 import logging
 from math import ceil
 import socket
-from threading import Event, Lock, Thread
+from threading import Event, Lock, RLock, Thread
 from time import monotonic, perf_counter
 from types import MappingProxyType
 from typing import Callable, Mapping
@@ -41,6 +41,7 @@ class BackendSnapshot:
     round_id: int | None = None
     last_success_round_id: int | None = None
     stale: bool = False
+    ewma_ttfb_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -144,14 +145,12 @@ class ProbeMonitor:
         self._checker = checker
         self.clock = clock
         self.recorder = recorder
-        self._observe = observe
-        self._lock = Lock()
+        self._observers = [observe] if observe is not None else []
+        self._lock = RLock()
         self._round_lock = Lock()
         self._history: deque[ProbeRound] = deque(maxlen=8)
         self._initial_states = {backend.id: BackendSnapshot() for backend in settings.backends}
-        probe = settings.probe
-        # Ardışık hata eşiği için gereken turları ve TCP + HTTP zaman bütçesini hesaba kat.
-        self._max_sample_age = probe.k_fail * probe.interval_seconds + 2 * probe.timeout_seconds
+        self._max_sample_age = settings.probe.max_sample_age
         self._stop = Event()
         self._thread: Thread | None = None
 
@@ -167,11 +166,24 @@ class ProbeMonitor:
         now = self.clock()
         return {
             backend_id: replace(state, status="UNKNOWN", tcp_connect_ms=None, http_ttfb_ms=None,
-                                ewma_connect_ms=None, stale=True)
+                                ewma_connect_ms=None, ewma_ttfb_ms=None, stale=True)
             if state.status == "UP" and state.last_success_at is not None
             and now - state.last_success_at >= self._max_sample_age else state
             for backend_id, state in states.items()
         }
+
+    @contextmanager
+    def routing_view(self, *, include_history=False):
+        """Politika güncellemesi ve DNS seçimi aynı yayın sınırını paylaşır."""
+        with self._lock:
+            yield self.snapshot(), (self.history() if include_history else ())
+
+    def subscribe(self, observe: Callable[[ProbeRound], None]) -> None:
+        """Yeni politika örneklerini eldeki turlarla başlat ve sonraki turları ilet."""
+        with self._lock:
+            for completed in self._history:
+                observe(completed)
+            self._observers.append(observe)
 
     def _sample(self, backend: Backend) -> ProbeSample:
         started_at = self.clock()
@@ -203,11 +215,11 @@ class ProbeMonitor:
             # Aynı kilit, geçmişe eklemeyi ve yeni karar snapshot'ının görünürlüğünü birleştirir.
             with self._lock:
                 self._history.append(completed)
-            if self._observe is not None:
-                try:
-                    self._observe(completed)
-                except Exception:
-                    logger.exception("Ölçüm turu işlenemedi round_id=%d", round_id)
+                for observe in self._observers:
+                    try:
+                        observe(completed)
+                    except Exception:
+                        logger.exception("Ölçüm turu işlenemedi round_id=%d", round_id)
             self._record_round(completed, previous)
             return completed
 
@@ -219,19 +231,22 @@ class ProbeMonitor:
             successes = state.consecutive_successes + 1
             # UNKNOWN ilk başarıda UP olur. DOWN durumundan dönüş için k_rise gerekir.
             status = "UP" if state.status != "DOWN" or successes >= config.k_rise else "DOWN"
-            ewma = None
-            if status == "UP" and measurement.tcp_connect_ms is not None:
-                # Yeni örneğin payı alfa. Uzun aradan veya arızadan sonra yeni seri başlar.
-                previous = state.ewma_connect_ms
-                if state.last_success_at is not None and sample.finished_at - state.last_success_at >= self._max_sample_age:
-                    previous = None
-                alpha = self.settings.p4.alpha
-                ewma = (measurement.tcp_connect_ms if previous is None else
-                        alpha * measurement.tcp_connect_ms + (1 - alpha) * previous)
+            expired = (state.last_success_at is not None and
+                       sample.finished_at - state.last_success_at >= self._max_sample_age)
+            # İki seride de yeni örneğin ağırlığı alfa. Bayat geçmişten sonra seri baştan başlar.
+            alpha = self.settings.p4.alpha
+
+            def ewma(value, previous):
+                if status != "UP" or value is None:
+                    return None
+                return value if expired or previous is None else alpha * value + (1 - alpha) * previous
+
             return BackendSnapshot(
                 status=status, tcp_connect_ms=measurement.tcp_connect_ms,
                 consecutive_successes=successes if status == "DOWN" else 0,
-                ewma_connect_ms=ewma, measured_at=sample.finished_at, last_success_at=sample.finished_at,
+                ewma_connect_ms=ewma(measurement.tcp_connect_ms, state.ewma_connect_ms),
+                ewma_ttfb_ms=ewma(measurement.http_ttfb_ms, state.ewma_ttfb_ms),
+                measured_at=sample.finished_at, last_success_at=sample.finished_at,
                 http_ttfb_ms=measurement.http_ttfb_ms, round_id=round_id, last_success_round_id=round_id,
             )
 
@@ -241,6 +256,7 @@ class ProbeMonitor:
         return replace(
             state, status=status, consecutive_failures=failures if status != "DOWN" else 0,
             consecutive_successes=0, ewma_connect_ms=state.ewma_connect_ms if status == "UP" else None,
+            ewma_ttfb_ms=state.ewma_ttfb_ms if status == "UP" else None,
             measured_at=sample.finished_at, round_id=round_id,
         )
 
@@ -265,6 +281,7 @@ class ProbeMonitor:
                 success=measurement.success, tcp_connect_ms=measurement.tcp_connect_ms,
                 http_ttfb_ms=measurement.http_ttfb_ms, retained_tcp_connect_ms=state.tcp_connect_ms,
                 retained_http_ttfb_ms=state.http_ttfb_ms, ewma_connect_ms=state.ewma_connect_ms,
+                ewma_ttfb_ms=state.ewma_ttfb_ms,
                 status=state.status, consecutive_failures=state.consecutive_failures,
                 consecutive_successes=state.consecutive_successes, error=measurement.error or None,
             )

@@ -29,7 +29,7 @@ def test_names_only_and_ttl_inheritance():
 
 @pytest.mark.parametrize("row", [
     {"name": "APP.lab.test.", "policy": "p1"},
-    {"name": "p5.lab.test", "policy": "p5"},
+    {"name": "p7.lab.test", "policy": "p7"},
     {"name": "p2.lab.test", "policy": "p2", "ttl": -1},
     {"name": "p2.lab.test", "policy": "p2", "ttl_strategy": "adaptive"},
 ])

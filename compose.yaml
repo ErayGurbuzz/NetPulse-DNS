@@ -57,7 +57,7 @@ services:
     environment:
       NETPULSE_CONFIG: /app/config/lab.yaml
       NETPULSE_EVENT_LOG: /tmp/netpulse-events.jsonl
-      NETPULSE_POLICY: ${NETPULSE_POLICY:-p1}
+      NETPULSE_POLICY: ${NETPULSE_POLICY:-}
     volumes:
       - ./config:/app/config:ro
     ports:
@@ -79,6 +79,19 @@ services:
     networks:
       lab:
         ipv4_address: 172.29.123.10
+
+  unbound:
+    build:
+      context: .
+      dockerfile: docker/unbound.Dockerfile
+    ports:
+      - "127.0.0.1:1153:1053/udp"
+      - "127.0.0.1:1153:1053/tcp"
+    depends_on:
+      dns:
+        condition: service_healthy
+    networks:
+      - lab
 
   client:
     build:

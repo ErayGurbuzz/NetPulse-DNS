@@ -13,6 +13,16 @@ dns:
     - {name: p2.lab.test, policy: p2, ttl_strategy: fixed}
     - {name: p3.lab.test, policy: p3, ttl_strategy: fixed}
     - {name: p4.lab.test, policy: p4, ttl_strategy: fixed}
+    - {name: p3-cache.lab.test, policy: p3, ttl: 15}
+    - {name: p3-ttfb.lab.test, policy: p3, metric: ttfb}
+    - {name: p5.lab.test, policy: p5, ttl_strategy: fixed}
+    - {name: p6.lab.test, policy: p6, ttl_strategy: decision}
+    # Karşılaştırma rotaları aynı HTTP TTFB örneklerini paylaşır.
+    - {name: p4-fixed.lab.test, policy: p4, metric: ttfb, ttl: 5}
+    - {name: p4-ttl30.lab.test, policy: p4, metric: ttfb, ttl: 30}
+    - {name: p4-rule.lab.test, policy: p4, metric: ttfb, ttl_strategy: rule}
+    - {name: p5-rule.lab.test, policy: p5, ttl_strategy: rule}
+    - {name: p6-fixed.lab.test, policy: p6, ttl: 5, ttl_strategy: fixed}
 
 probe:
   interval_seconds: 2
@@ -25,6 +35,24 @@ probe:
 p4:
   alpha: 0.3
   hysteresis_fraction: 0.10
+
+p5:
+  k: 0.5
+  h: 5
+  clip: 3
+  scale_floor_ms: 1
+  min_pairs: 3
+
+p6:
+  measurement_variance: 4    # ms²
+  process_floor: 1           # ms²/s
+  process_ceiling: 2500      # ms²/s
+  process_alpha: 0.2
+  uncertainty_weight: 1
+  failure_cost_rate: 4        # Her ardışık hata için ms/s
+  degradation_weight: 0.15
+  query_cost_ms_seconds: 60  # ms·s
+  min_samples: 3
 
 backends:
   - id: A

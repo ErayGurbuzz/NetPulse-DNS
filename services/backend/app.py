@@ -2,9 +2,12 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from pathlib import Path
+from time import sleep
 
 SERVER_ID = os.environ.get("SERVER_ID", "UNKNOWN")
 APP_PORT = int(os.environ.get("APP_PORT", "8000"))
+DELAY_FILE = Path("/tmp/netpulse-http-delay-ms")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -12,6 +15,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/", "/health"):
             self.send_error(404, "Not found")
             return
+
+        # Gray Failure yalnızca uygulama yanıtını geciktirir. TCP el sıkışması normal kalır.
+        try:
+            delay_ms = int(DELAY_FILE.read_text())
+        except FileNotFoundError:
+            delay_ms = 0
+        if delay_ms:
+            sleep(delay_ms / 1000)
 
         payload = json.dumps({"server": SERVER_ID, "status": "UP"}).encode("utf-8")
         self.send_response(200)
