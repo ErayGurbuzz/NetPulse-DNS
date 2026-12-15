@@ -5,6 +5,7 @@ Run from the Docker network via: docker compose run --rm client
 import argparse
 from http.client import HTTPException
 import json
+from math import isfinite
 import os
 import socket
 import time
@@ -41,18 +42,18 @@ def lookup(host: str, port: int, name: str) -> str:
     return str(address_record(query_dns(host, port, name)).rdata)
 
 
-def check_backend(ip: str, port: int) -> tuple[str, str]:
+def check_backend(ip: str, port: int, *, timeout: float = 3) -> tuple[str, str]:
     # Her örnek DNS yanıtındaki IP'ye yeni bir HTTP bağlantısı açar.
     request = Request(f"http://{ip}:{port}/health",
                       headers={"User-Agent": "NetPulse-DNS", "Connection": "close"})
-    with HTTP.open(request, timeout=3) as response:
+    with HTTP.open(request, timeout=timeout) as response:
         data = json.loads(response.read().decode("utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("server"), str):
         raise ValueError("Unexpected HTTP health response")
     return data["server"], data["status"]
 
 
-def measure_request(host: str, port: int, name: str, http_port: int) -> dict:
+def measure_request(host: str, port: int, name: str, http_port: int, http_timeout: float = 3) -> dict:
     """İstemcinin DNS yanıtını, TTL'yi ve gerçek HTTP sonucunu birlikte kaydet."""
     start = time.monotonic()
     result = dict(event="request", name=name, resolver=host, started_at=start, ttl=None, ip=None,
@@ -65,35 +66,37 @@ def measure_request(host: str, port: int, name: str, http_port: int) -> dict:
     except (OSError, DNSError, RuntimeError, ValueError) as exc:
         result["error"] = f"DNS: {exc}"
     finally:
-        result["dns_ms"] = (time.monotonic() - start) * 1000
+        result["dns_finished_at"] = time.monotonic()
+        result["dns_ms"] = (result["dns_finished_at"] - start) * 1000
 
     if result["ip"] is not None:
         http_start = time.monotonic()
         try:
-            server, status = check_backend(result["ip"], http_port)
+            server, status = check_backend(result["ip"], http_port, timeout=http_timeout)
             result["backend"] = server
             if status != "UP":
                 raise RuntimeError(f"Backend {server} returned {status}")
         except (OSError, HTTPException, RuntimeError, ValueError, KeyError) as exc:
             result["error"] = f"HTTP: {exc}"
         finally:
-            result["http_ms"] = (time.monotonic() - http_start) * 1000
+            result["http_finished_at"] = time.monotonic()
+            result["http_ms"] = (result["http_finished_at"] - http_start) * 1000
     return result
 
 
-def sample_routes(host, port, names, http_port, count, interval):
+def sample_routes(host, port, names, http_port, count, interval, http_timeout):
     """Her DNS adını diğer adların HTTP bekleme süresinden bağımsız örnekle."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Lock
 
     output = Lock()
     origin = time.monotonic()
-    print(json.dumps({"event": "client_ready", "time": origin}), flush=True)
+    print(json.dumps({"event": "client_ready", "time": origin, "unix_time": time.time()}), flush=True)
 
     def sample_name(name):
         deadline = origin
         for index in range(1, count + 1):
-            result = measure_request(host, port, name, http_port)
+            result = measure_request(host, port, name, http_port, http_timeout)
             row = dict(result, index=index, elapsed_s=result["started_at"] - origin)
             with output:
                 print(json.dumps(row), flush=True)
@@ -111,19 +114,22 @@ def main(argv=None):
     parser.add_argument("--interval", type=float, default=0.2)
     parser.add_argument("--expect", help="Comma-separated backend IDs, one per request")
     parser.add_argument("--jsonl", nargs="+", metavar="NAME", help="Collect real DNS and HTTP measurements")
+    parser.add_argument("--http-timeout", type=float, default=3, help="HTTP timeout in JSONL mode")
     args = parser.parse_args(argv)
     expected = [item.strip() for item in args.expect.split(",")] if args.expect else None
     if expected is not None and (len(expected) != args.count or not all(expected)):
         parser.error("--expect must contain one backend ID per request")
-    if args.count < 1 or args.interval < 0:
+    if args.count < 1 or not isfinite(args.interval) or args.interval < 0:
         parser.error("--count must be positive and --interval nonnegative")
+    if not isfinite(args.http_timeout) or args.http_timeout <= 0:
+        parser.error("--http-timeout must be positive and finite")
 
     host = os.getenv("DNS_HOST", "dns")
     port = int(os.getenv("DNS_PORT", "1053"))
     name = os.getenv("DNS_NAME", "app.lab.test")
     http_port = int(os.getenv("HTTP_PORT", "8000"))
     if args.jsonl:
-        sample_routes(host, port, args.jsonl, http_port, args.count, args.interval)
+        sample_routes(host, port, args.jsonl, http_port, args.count, args.interval, args.http_timeout)
         return 0
     print(f"DNS: {host}:{port} | name: {name}", flush=True)
     print("No  Chosen IP        Backend  Health", flush=True)

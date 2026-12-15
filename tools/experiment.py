@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 from math import ceil, isfinite
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 from threading import Event
 from time import monotonic, sleep, time
@@ -41,10 +42,12 @@ def queue(service):
     return compose("exec", "-T", "-u", "0", service, "tc", "qdisc", "show", "dev", "eth0", capture=True)
 
 
-def shape(service, delay, jitter=0):
+def shape(service, delay, jitter=0, *, seed=None):
     args = [f"{delay}ms"]
     if jitter:
         args += [f"{jitter}ms", "distribution", "normal"]
+        if seed is not None:
+            args += ["seed", str(seed)]
     compose("exec", "-T", "-u", "0", service, "tc", "qdisc", "replace", "dev", "eth0", "root",
             "netem", "delay", *args)
 
@@ -68,7 +71,30 @@ def save_client_output(stream, path, ready):
                 ready.set()
 
 
-def run_scenario(name, routes, interval, output):
+def container_event_time(service, state_field):
+    """Docker'ın Linux VM üzerinde kaydettiği gerçek durma/başlama zamanını oku."""
+    container_id = compose("ps", "-aq", service, capture=True).strip()
+    timestamp = subprocess.check_output(("docker", "inspect", "--format",
+                                         "{{.State." + state_field + "}}", container_id),
+                                        cwd=ROOT, text=True, timeout=10).strip()
+    return datetime.fromisoformat(timestamp).timestamp()
+
+
+def export_authority(path):
+    """Yalnızca bu senaryonun süreç kimliğine ait tamamlanmış JSONL satırlarını al."""
+    code = """from pathlib import Path
+import json
+data = Path('/tmp/netpulse-events.jsonl').read_text(encoding='utf-8')
+lines = data[:data.rfind(chr(10))].splitlines()
+run_id = json.loads(lines[-1])['run_id']
+for line in lines:
+    if json.loads(line)['run_id'] == run_id:
+        print(line)
+"""
+    path.write_text(compose("exec", "-T", "dns", "python", "-c", code, capture=True), encoding="utf-8")
+
+
+def run_scenario(name, routes, interval, output, seed, http_timeout):
     seconds, initial, actions = SCENARIOS[name]
     if name == "ttl":
         routes = (*routes, "p4-ttl30.lab.test") if "p4-ttl30.lab.test" not in routes else routes
@@ -83,7 +109,8 @@ def run_scenario(name, routes, interval, output):
             timeline.flush()
 
         try:
-            log(event="scenario", name=name, initial_delays_ms=baseline, routes=routes)
+            log(event="scenario", name=name, initial_delays_ms=baseline, routes=routes,
+                seed=seed, interval_s=interval, http_timeout_s=http_timeout)
             for service, delay in baseline.items():
                 shaped.add(service)
                 shape(service, delay)
@@ -91,8 +118,9 @@ def run_scenario(name, routes, interval, output):
             compose("restart", "dns", "unbound")
             compose("up", "-d", "--wait", "--no-build", timeout=60)
             sleep(6)
-            run_client(name, routes, interval, output, seconds, actions, baseline, stopped, delayed, log)
-            compose("cp", "dns:/tmp/netpulse-events.jsonl", str(output / f"{name}-authority.jsonl"))
+            run_client(name, routes, interval, output, seconds, actions, baseline, stopped, delayed, log,
+                       seed, http_timeout)
+            export_authority(output / f"{name}-authority.jsonl")
         finally:
             errors = []
             for service in BACKENDS:
@@ -110,13 +138,14 @@ def run_scenario(name, routes, interval, output):
                 raise RuntimeError("Deney temizliği tamamlanamadı: " + ", ".join(errors))
 
 
-def run_client(name, routes, interval, output, seconds, actions, baseline, stopped, delayed, log):
+def run_client(name, routes, interval, output, seconds, actions, baseline, stopped, delayed, log,
+               seed, http_timeout):
     ready = Event()
     count = ceil(seconds / interval) + 1
     container = f"netpulse-experiment-{uuid4().hex[:10]}"
     command = (*DOCKER, "run", "--rm", "--no-deps", "-T", "--name", container, "-e", "DNS_HOST=unbound",
                "client", "python", "/app/tools/smoke_test.py", "--count", str(count),
-               "--interval", str(interval), "--jsonl", *routes)
+               "--interval", str(interval), "--http-timeout", str(http_timeout), "--jsonl", *routes)
     with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, encoding="utf-8") as process:
         with ThreadPoolExecutor(max_workers=1) as reader:
             saved = reader.submit(save_client_output, process.stdout, output / f"{name}-client.jsonl", ready)
@@ -129,18 +158,23 @@ def run_client(name, routes, interval, output, seconds, actions, baseline, stopp
                     sleep(max(0, started_at + offset - monotonic()))
                     log(event=action, service=service, values=values, planned_s=offset,
                         started_s=monotonic() - started_at)
+                    effect_at = None
                     if action == "netem":
-                        shape(service, *values)
+                        shape(service, *values, seed=seed)
                     elif action == "http":
                         delayed.add(service)
                         http_delay(service, *values)
                     elif action == "stop":
                         stopped.add(service)
                         compose("stop", "--timeout", "1", service)
+                        effect_at = container_event_time(service, "FinishedAt")
                     elif action == "start":
                         compose("start", service)
                         stopped.remove(service)
+                        effect_at = container_event_time(service, "StartedAt")
                         shape(service, baseline[service])
+                    log(event="action_completed", action=action, service=service,
+                        effect_unix_time=time() if effect_at is None else effect_at)
                 if process.wait(timeout=count * max(interval, 7) + 10):
                     raise RuntimeError("Deney istemcisi hata ile sonlandı")
                 saved.result()
@@ -155,18 +189,33 @@ def main():
     parser.add_argument("scenario", choices=(*SCENARIOS, "all"))
     parser.add_argument("--routes", nargs="+")
     parser.add_argument("--interval", type=float, default=1)
+    parser.add_argument("--http-timeout", type=float, default=3)
+    parser.add_argument("--seeds", type=int, nargs="+", help="Repeat with these NetEm jitter seeds")
     args = parser.parse_args()
     if not isfinite(args.interval) or args.interval <= 0:
         parser.error("--interval must be positive and finite")
+    if not isfinite(args.http_timeout) or args.http_timeout <= 0:
+        parser.error("--http-timeout must be positive and finite")
+    if args.seeds and (len(set(args.seeds)) != len(args.seeds) or any(s < 1 or s >= 2**64 for s in args.seeds)):
+        parser.error("--seeds requires distinct positive 64-bit values")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     output = ROOT / "results" / f"experiment-{stamp}-{uuid4().hex[:6]}"
     output.mkdir(parents=True)
     print(output, flush=True)
-    compose("up", "-d", "--wait", "--no-build", timeout=60)
     names = SCENARIOS if args.scenario == "all" else (args.scenario,)
-    for name in names:
-        print(name, flush=True)
-        run_scenario(name, tuple(args.routes or DEFAULT_ROUTES), args.interval, output)
+    routes = tuple(dict.fromkeys(args.routes or DEFAULT_ROUTES))
+    for file in ("lab.yaml", "unbound.conf"):
+        copyfile(ROOT / "config" / file, output / file)
+    plan = dict(routes=routes, scenarios={name: SCENARIOS[name] for name in names},
+                seeds=args.seeds, interval_s=args.interval, http_timeout_s=args.http_timeout)
+    (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    compose("up", "-d", "--wait", "--no-build", timeout=60)
+    for seed in args.seeds or (None,):
+        run_dir = output if seed is None else output / f"seed-{seed}"
+        run_dir.mkdir(exist_ok=True)
+        for name in names:
+            print(f"{seed}: {name}", flush=True)
+            run_scenario(name, routes, args.interval, run_dir, seed, args.http_timeout)
 
 
 if __name__ == "__main__":
