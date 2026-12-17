@@ -1,0 +1,153 @@
+{
+  "routes": [
+    "p4-fixed.lab.test",
+    "p4-rule.lab.test",
+    "p6-fixed.lab.test",
+    "p6-v0-fixed.lab.test",
+    "p6.lab.test",
+    "p6-v0.lab.test"
+  ],
+  "scenarios": {
+    "stable": [
+      180,
+      [
+        10,
+        55,
+        100
+      ],
+      []
+    ],
+    "near": [
+      180,
+      [
+        35,
+        38,
+        80
+      ],
+      []
+    ],
+    "jitter": [
+      180,
+      [
+        25,
+        30,
+        90
+      ],
+      [
+        [
+          4,
+          "netem",
+          "app-a",
+          25,
+          15
+        ],
+        [
+          45,
+          "netem",
+          "app-a",
+          60,
+          15
+        ],
+        [
+          90,
+          "netem",
+          "app-a",
+          12,
+          8
+        ],
+        [
+          135,
+          "netem",
+          "app-a",
+          45,
+          15
+        ]
+      ]
+    ],
+    "stationary-jitter": [
+      180,
+      [
+        25,
+        25,
+        90
+      ],
+      [
+        [
+          4,
+          "netem",
+          "app-a",
+          25,
+          10
+        ],
+        [
+          4,
+          "netem",
+          "app-b",
+          25,
+          10
+        ]
+      ]
+    ],
+    "outage": [
+      180,
+      [
+        10,
+        55,
+        100
+      ],
+      [
+        [
+          7,
+          "stop",
+          "app-a"
+        ],
+        [
+          20,
+          "start",
+          "app-a"
+        ]
+      ]
+    ],
+    "outage-late": [
+      180,
+      [
+        10,
+        55,
+        100
+      ],
+      [
+        [
+          53,
+          "stop",
+          "app-a"
+        ],
+        [
+          66,
+          "start",
+          "app-a"
+        ]
+      ]
+    ],
+    "stable-solo": [
+      60,
+      [
+        10,
+        55,
+        100
+      ],
+      []
+    ]
+  },
+  "profile": "final",
+  "seeds": [
+    196613,
+    262147
+  ],
+  "interval_s": 1.25,
+  "http_timeout_s": 1.0,
+  "route_overrides": {
+    "stable-solo": [
+      "p6-fixed.lab.test"
+    ]
+  }
+}

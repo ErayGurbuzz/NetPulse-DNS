@@ -21,11 +21,13 @@ class LevelEstimate:
 
 
 class PredictivePolicy:
-    def __init__(self, settings: P6Settings, interval: float, max_age: float, fixed_ttl: int | None = None):
+    def __init__(self, settings: P6Settings, interval: float, max_age: float, fixed_ttl: int | None = None,
+                 *, use_uncertainty: bool = True):
         self.settings = settings
         self.interval = interval
         self.max_age = max_age
         self.ttls = (fixed_ttl,) if fixed_ttl is not None else TTL_CANDIDATES
+        self.uncertainty_weight = settings.uncertainty_weight if use_uncertainty else 0.0
         self._levels: dict[str, LevelEstimate] = {}
         self._last_round = 0
 
@@ -88,7 +90,9 @@ class PredictivePolicy:
                 uncertainty = sqrt(variance + estimate.process * ttl / 2)
                 risk = rate * ttl / 2
                 dns_cost = s.query_cost_ms_seconds / ttl
-                score = estimate.mean + s.uncertainty_weight * uncertainty + risk + dns_cost
+                # V0 yalnız belirsizlik cezasını çıkarır. Risk, adaylar ve Kalman durumu aynıdır.
+                uncertainty_cost = self.uncertainty_weight * uncertainty
+                score = estimate.mean + uncertainty_cost + risk + dns_cost
                 costs.append(dict(backend=key, ttl=ttl, mean_ms=estimate.mean,
                                   uncertainty_ms=uncertainty, variance_ms2=variance,
                                   process_ms2_per_s=estimate.process, risk_rate_ms_per_s=rate,

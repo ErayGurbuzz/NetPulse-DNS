@@ -147,7 +147,7 @@ class DNSResponder:
                     fields = dict(
                         name=name, policy=self.routes[name].policy, client=client,
                         ttl_strategy=route.ttl_strategy,
-                        metric=route.metric or ("ttfb" if route.policy in ("p5", "p6") else "tcp"),
+                        metric=route.metric or ("ttfb" if route.policy in ("p5", "p6", "p6-v0") else "tcp"),
                         query_id=query.header.id, decision_at=ctx.now,
                         round_id=next((state.round_id for state in health.values()), None),
                         backend=decision.backend_id, previous_backend=previous,
@@ -185,7 +185,8 @@ def main():
     settings = load_settings(path)
     override = os.environ.get("NETPULSE_POLICY")
     if override and (policy := override.strip().lower()) != settings.policy:
-        settings = replace(settings, policy=policy, ttl_strategy="decision" if policy == "p6" else "fixed", metric=None)
+        settings = replace(settings, policy=policy,
+                           ttl_strategy="decision" if policy in ("p6", "p6-v0") else "fixed", metric=None)
     event_path = os.environ.get("NETPULSE_EVENT_LOG")
     try:
         event_file = open(event_path, "a", encoding="utf-8", buffering=1) if event_path else nullcontext(None)

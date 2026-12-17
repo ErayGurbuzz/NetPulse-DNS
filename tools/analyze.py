@@ -14,13 +14,17 @@ import yaml
 
 P4_RULE = "p4-rule.lab.test"
 P6 = "p6.lab.test"
+V0 = "p6-v0.lab.test"
+V0_FIXED = "p6-v0-fixed.lab.test"
+V1_FIXED = "p6-fixed.lab.test"
 FIXED = "p4-fixed.lab.test"
 LONG = "p4-ttl30.lab.test"
 LABELS = {
     "p1.lab.test": "P1", "p2.lab.test": "P2", "p3.lab.test": "P3 · TCP",
     "p4.lab.test": "P4 · TCP", "p5.lab.test": "P5 · 5 sn", P6: "P6 · ortak",
     FIXED: "P4 · 5 sn", LONG: "P4 · 30 sn", P4_RULE: "P4 · kural",
-    "p5-rule.lab.test": "P5 · kural", "p6-fixed.lab.test": "P6 · 5 sn",
+    "p5-rule.lab.test": "P5 · kural", V1_FIXED: "P6 · 5 sn",
+    V0: "P6-v0 · ortak", V0_FIXED: "P6-v0 · 5 sn",
 }
 BASE_COLORS = dict(P1="#4b6072", P2="#a75b16", P3="#187a70", P4="#6553a2", P5="#a2446f", P6="#25679f")
 VARIANTS = {
@@ -86,7 +90,7 @@ def load_runs(root):
             for row in events:
                 if row["event_type"] == "dns_decision":
                     decisions[row["name"]].append(row)
-            expected_names = set(plan["routes"])
+            expected_names = set(plan.get("route_overrides", {}).get(case, plan["routes"]))
             if case == "ttl":
                 expected_names.add(LONG)
             count = ceil(duration / plan["interval_s"]) + 1
@@ -194,9 +198,10 @@ def outage_rows(run, backend_ips):
                            if r["decision_at"] <= result["dns_finished_at"]), None)
             if latest and latest["backend"] == result["backend"]:
                 origin = latest["decision_at"] - run.origin
-        early = next((r["http_finished_at"] - run.origin for r in rows
-                      if stopped <= r["started_at"] - run.origin and r["http_finished_at"] - run.origin < up
-                      and r["backend"] in ("B", "C") and not r["error"]), None)
+        after_stop = next((r["http_finished_at"] - run.origin for r in rows
+                           if stopped <= r["started_at"] - run.origin
+                           and r["backend"] in ("B", "C") and not r["error"]), None)
+        early = after_stop if after_stop is not None and after_stop < up else None
         returned = next((r["http_finished_at"] - run.origin for r in rows if r["backend"] == "A"
                          and r["error"] is None and r["http_finished_at"] - run.origin >= restarted), None)
         preceding = next((r for r in reversed(run.decisions[route])
@@ -210,6 +215,7 @@ def outage_rows(run, backend_ips):
             client_alternate_after_detection_s=None if first_http is None else first_http-down,
             authority_to_client_http_s=None if origin is None else first_http-origin,
             first_returned_to_a_at_s=returned, first_alternate_started_after_stop_http_at_s=early,
+            first_alternate_after_stop_any_http_at_s=after_stop,
             authority_backend_before_stop=preceding["backend"] if preceding else None,
             authority_ttl_remaining_at_stop_s=remaining,
         )
@@ -311,11 +317,14 @@ def analyze(root, output):
             outages.extend(dict(scenario=run.case, **row) for row in outage_rows(run, backend_ips))
     for (case, route), group in groups.items():
         per_case.append(dict(scenario=case, **metrics(group, route)))
+    main_runs = [run for run in runs if run.case not in plan.get("route_overrides", {})]
     for route in plan["routes"]:
-        overall.append(metrics(runs, route))
+        overall.append(metrics(main_runs, route))
     rules = {(r["seed"], r["scenario"]): r for r in per_run if r["route"] == P4_RULE}
     for joint in (r for r in per_run if r["route"] == P6):
-        rule = rules[joint["seed"], joint["scenario"]]
+        rule = rules.get((joint["seed"], joint["scenario"]))
+        if rule is None:
+            continue
         paired.append(dict(seed=joint["seed"], scenario=joint["scenario"],
                            p6_minus_p4_mean_ms=joint["http_mean_ms"]-rule["http_mean_ms"],
                            p6_minus_p4_p95_ms=joint["http_p95_ms"]-rule["http_p95_ms"],
@@ -328,13 +337,136 @@ def analyze(root, output):
     return runs, overall, per_case, ttl, outages
 
 
+def final_analysis(output, runs, cases, outages):
+    """Sabit TTL ve dinamik TTL farklarını aynı tohum ve senaryo içinde karşılaştır."""
+    import matplotlib
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+    import pandas as pd
+    import seaborn as sns
+
+    comparisons = ((V0_FIXED, V1_FIXED), (V1_FIXED, FIXED), (V0_FIXED, FIXED),
+                   (V0, V0_FIXED), (P6, V1_FIXED), (P4_RULE, FIXED), (V0, P6))
+
+    def combined(row):
+        good = row["requests"] - row["failures"]
+        return ((row["http_mean_ms"] or 0) * good + 1000 * row["failures"]) / row["requests"]
+
+    fields = ("http_mean_ms", "http_median_ms", "http_p95_ms", "failure_pct",
+              "queries_per_100_requests", "http_server_changes", "combined_ms")
+    paired, controls = [], []
+    by_run = {(r.seed, r.case): r for r in runs}
+    for run in runs:
+        if run.case == "stable-solo":
+            one = run.requests[V1_FIXED]
+            shared = by_run[run.seed, "stable"].requests[V1_FIXED][:len(one)]
+
+            def p95(rows, field):
+                values = [r[field] for r in rows if not r["error"] and r[field] is not None]
+                return quantiles(values, n=100, method="inclusive")[94] if len(values) > 1 else next(iter(values), None)
+
+            controls.append(dict(seed=run.seed, samples=len(one), solo_p95_ms=p95(one, "http_ms"),
+                                 shared_p95_ms=p95(shared, "http_ms"), solo_dns_p95_ms=p95(one, "dns_ms"),
+                                 shared_dns_p95_ms=p95(shared, "dns_ms"),
+                                 solo_errors=sum(r["error"] is not None for r in one),
+                                 shared_errors=sum(r["error"] is not None for r in shared)))
+            continue
+        scored = {route: metrics([run], route) for route in run.requests}
+        for row in scored.values():
+            row["combined_ms"] = combined(row)
+        for left, right in comparisons:
+            if left not in scored or right not in scored:
+                continue
+            a, b = scored[left], scored[right]
+            paired.append(dict(seed=run.seed, scenario=run.case, route=left, reference=right,
+                               **{field: None if a[field] is None or b[field] is None else a[field]-b[field]
+                                  for field in fields}))
+    save_csv(output / "nihai-eslesmis-farklar.csv", paired)
+    save_csv(output / "rota-yuk-kontrolu.csv", controls)
+
+    names = {**SCENARIOS, "stationary-jitter": "Eşit ortalamalı jitter"}
+    final_labels = {**LABELS, P6: "P6-v1 · ortak", V1_FIXED: "P6-v1 · 5 sn"}
+    colors = policy_palette()
+    palette = {final_labels[route]: colors[label] for route, label in LABELS.items()}
+    by_case = defaultdict(list)
+    for row in cases:
+        if row["scenario"] != "stable-solo":
+            by_case[row["scenario"]].append(dict(row, label=final_labels[row["route"]], combined_ms=combined(row)))
+    sns.set_theme(style="whitegrid")
+    fig, axes = plt.subplots(2, 3, figsize=(13, 7), layout="constrained")
+    points = []
+    x, y = "queries_per_100_requests", "combined_ms"
+    xmax = max(row[x] for rows in by_case.values() for row in rows)
+    ymax = max(row[y] for rows in by_case.values() for row in rows)
+    for ax, (case, rows) in zip(axes.flat, by_case.items()):
+        for row in rows:
+            # Etkin sınır hem birleşik maliyeti hem sorgu yükünü en aza indirir.
+            row["pareto"] = not any(a[x] <= row[x] and a[y] <= row[y] and
+                                    (a[x] < row[x] or a[y] < row[y]) for a in rows)
+        points.extend(rows)
+        sns.scatterplot(data=pd.DataFrame(rows), x=x, y=y, hue="label", style="pareto", palette=palette,
+                        s=78, ax=ax, legend=ax is axes.flat[0])
+        ax.set(title=names[case], xlabel="100 istekte yetkili DNS", ylabel="Birleşik istemci maliyeti (ms)",
+               xlim=(0, 1.12*xmax), ylim=(0, 1.12*ymax))
+    handles, labels = axes.flat[0].get_legend_handles_labels()
+    axes.flat[0].get_legend().remove()
+    legend = [(h, {"True": "Pareto sınırında", "False": "Baskılanan"}.get(k, k))
+              for h, k in zip(handles, labels) if k not in ("label", "pareto")]
+    fig.legend(*zip(*legend),
+               loc="outside lower center", ncol=6, fontsize=8, frameon=False)
+    save_figure(output, "nihai-pareto", fig)
+    save_csv(output / "nihai-pareto.csv", points)
+    plot_outages(output, runs, outages, label_map=final_labels)
+
+    lines = ["# NetPulse-DNS nihai deney karşılaştırması", "",
+             "P6-v1 mevcut P6'dır. P6-v0 yalnız belirsizlik cezasını çıkarır. "
+             "İki varyant da aynı risk terimini ve sağlık/ısınma kurallarını kullanır.", "",
+             "Başarısız tüm istekler birleşik maliyete 1.000 ms olarak girer. "
+             "Ortalama, medyan ve P95 sütunları yalnız başarılı HTTP sürelerine aittir.", "",
+             "| Senaryo | Rota | Ort. / medyan / P95 (ms) | Hata % | DNS / 100 | HTTP geçişi | Birleşik (ms) | Pareto |",
+             "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |"]
+
+    def fmt(value):
+        return "—" if value is None else f"{value:.2f}".replace(".", ",")
+
+    for row in points:
+        latency = " / ".join(fmt(row[k]) for k in fields[:3])
+        lines.append(f'| {names[row["scenario"]]} | {row["label"]} | {latency} | {fmt(row["failure_pct"])} | '
+                     f'{fmt(row[x])} | {row["http_server_changes"]} | {fmt(row[y])} | {"Evet" if row["pareto"] else "—"} |')
+    lines += ["", "## Arıza ve rota yükü", "",
+              "Süre, fiziksel duruştan sonra başlayan ilk başarılı alternatif HTTP isteğinin bitişine kadardır. "
+              "UP öncesindeki geçiş ile koşu sonuna kadar gözlenen geçiş ayrı verildi.", "",
+              "| Faz | Tohum | Rota | UP öncesi ilk alternatif (sn) | Koşu sonuna kadar ilk alternatif (sn) |",
+              "| --- | ---: | --- | ---: | ---: |"]
+    for r in outages:
+        end = r["first_alternate_started_after_stop_http_at_s"]
+        any_end = r["first_alternate_after_stop_any_http_at_s"]
+        lines.append(f'| {names[r["scenario"]]} | {r["seed"]} | {final_labels[r["route"]]} | '
+                     f'{fmt(None if end is None else end-r["stop_at_s"])} | '
+                     f'{fmt(None if any_end is None else any_end-r["stop_at_s"])} |')
+    lines += ["", "Kararlı senaryodaki ilk 49 istek ile aynı tohumlu tek-rota kontrolü eşleştirildi. "
+              "Bu kontrol yalnız kararlı P6-v1 sabit TTL rotasını kapsar.", "",
+              "| Tohum | Paylaşımlı / tek-rota HTTP P95 (ms) | Paylaşımlı / tek-rota DNS P95 (ms) | Hata |",
+              "| ---: | ---: | ---: | ---: |"]
+    for row in controls:
+        lines.append(f'| {row["seed"]} | {fmt(row["shared_p95_ms"])} / {fmt(row["solo_p95_ms"])} | '
+                     f'{fmt(row["shared_dns_p95_ms"])} / {fmt(row["solo_dns_p95_ms"])} | '
+                     f'{row["shared_errors"]} / {row["solo_errors"]} |')
+    lines += ["", "[Eşleşmiş farklar](nihai-eslesmis-farklar.csv) · [TTL dağılımı](ttl-dagilimi.csv) · "
+              "[Pareto grafiği](nihai-pareto.svg) · [Arıza grafiği](05-ariza.svg) · [Arıza zamanları](ariza-zamanlari.csv)"]
+    if (output.parent / "diagnosis" / "RAPOR.md").is_file():
+        lines.append("[P6-v2 çevrimdışı teşhisi](../diagnosis/RAPOR.md)")
+    (output / "RAPOR.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def policy_palette():
     from matplotlib.colors import to_rgb
 
     # Her politika rengi TTL çeşidine göre aynı oranda beyaza yaklaştırılır.
-    return {label: tuple(v + VARIANTS.get(route, (0,))[0] * (1-v)
-                         for v in to_rgb(BASE_COLORS[route[:2].upper()]))
-            for route, label in LABELS.items()}
+    return {**{label: tuple(v + VARIANTS.get(route, (0,))[0] * (1-v)
+                            for v in to_rgb(BASE_COLORS[route[:2].upper()]))
+               for route, label in LABELS.items()},
+            LABELS[V0]: "#28685c", LABELS[V0_FIXED]: "#6d958c"}
 
 
 def plot(output, runs, overall, cases, ttl, outages):
@@ -648,7 +780,7 @@ def save_figure(output, name, figure, *, bbox_inches=None):
     plt.close(figure)
 
 
-def plot_outages(output, runs, outages):
+def plot_outages(output, runs, outages, *, label_map=LABELS):
     import matplotlib
     matplotlib.use("Agg")
     from matplotlib import pyplot as plt
@@ -663,7 +795,7 @@ def plot_outages(output, runs, outages):
     outage_runs = [run for run in runs if run.case in ("outage", "outage-late")]
     if not outage_runs:
         return
-    outage_routes = [r for r in ("p1.lab.test", "p2.lab.test", FIXED, P4_RULE, "p6-fixed.lab.test", P6)
+    outage_routes = [r for r in ("p1.lab.test", "p2.lab.test", FIXED, P4_RULE, V0_FIXED, V1_FIXED, V0, P6)
                      if r in outage_runs[0].requests]
     fig, axes = plt.subplots(len(outage_runs), 1, figsize=(10.4, 2.7 * len(outage_runs)), sharex=True,
                              squeeze=False, layout="constrained")
@@ -691,7 +823,7 @@ def plot_outages(output, runs, outages):
             if recovered is not None:
                 ax.scatter(recovered - stop, y, marker="o", s=46, facecolors="white",
                            edgecolors=palette[label], linewidths=1.4, zorder=4)
-        ax.set_yticks(range(len(outage_routes) + 1), ["DNS sağlığı", *[LABELS[route] for route in outage_routes]])
+        ax.set_yticks(range(len(outage_routes) + 1), ["DNS sağlığı", *[label_map[route] for route in outage_routes]])
         ax.set(ylim=(len(outage_routes) + .55, -.55), xlim=(0, horizon))
         ax.xaxis.set_major_formatter(tick)
         ax.grid(False, axis="y")
@@ -893,7 +1025,9 @@ def main():
         runs, overall, cases, ttl, outages = analyze(args.experiment, output)
         forecasts, sensitivity = predictive_tables(output, runs, config["p6"])
         plan = json.loads((args.experiment / "plan.json").read_text(encoding="utf-8"))
-        if plan.get("profile") == "followup":
+        if plan.get("profile") == "final":
+            final_analysis(output, runs, cases, outages)
+        elif plan.get("profile") == "followup":
             followup_report(output, runs, cases, outages, forecasts, sensitivity)
         else:
             plot(output, runs, overall, cases, ttl, outages)

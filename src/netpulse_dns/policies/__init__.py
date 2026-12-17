@@ -17,7 +17,7 @@ _REGISTRY = {
 
 
 def policy_names() -> tuple[str, ...]:
-    return (*_REGISTRY, "p5", "p6")
+    return (*_REGISTRY, "p5", "p6", "p6-v0")
 
 
 def create_policy(name: str, *, hysteresis_fraction: float = 0.10, metric: str = "tcp"):
@@ -48,11 +48,11 @@ def create_routing_policy(name: str, *, hysteresis_fraction: float = 0.10, metri
     if name == "p5":
         from ..config import P5Settings
         return CUSUMPolicy(settings.p5 if settings is not None else P5Settings())
-    if name == "p6":
+    if name in ("p6", "p6-v0"):
         from ..config import P6Settings, ProbeSettings
         probe = settings.probe if settings is not None else ProbeSettings()
         return PredictivePolicy(settings.p6 if settings is not None else P6Settings(),
-                                probe.interval_seconds, probe.max_sample_age, fixed_ttl)
+                                probe.interval_seconds, probe.max_sample_age, fixed_ttl, use_uncertainty=name == "p6")
     policy = create_policy(name, hysteresis_fraction=hysteresis_fraction, metric=metric)
     reason = "minimum_http_ttfb" if name == "p3" and metric == "ttfb" else None
     return PolicyAdapter(name, policy, reason=reason)

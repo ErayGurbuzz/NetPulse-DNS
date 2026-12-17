@@ -116,12 +116,12 @@ class NamedRoute:
             raise ValueError(f"Unsupported TTL strategy: {self.ttl_strategy}")
         if not 0 <= self.ttl <= 86400:
             raise ValueError("DNS TTL must be between 0 and 86400 seconds")
-        if self.ttl_strategy == "decision" and self.policy != "p6":
+        predictive = self.policy in ("p6", "p6-v0")
+        if self.ttl_strategy == "decision" and not predictive:
             raise ValueError("Decision TTL requires P6")
-        if self.policy == "p6" and (self.ttl_strategy == "rule" or
-                                    (self.ttl_strategy == "fixed" and self.ttl == 0)):
+        if predictive and (self.ttl_strategy == "rule" or (self.ttl_strategy == "fixed" and self.ttl == 0)):
             raise ValueError("P6 requires decision TTL or a positive fixed TTL")
-        if self.metric not in (None, "tcp", "ttfb") or (self.policy in ("p5", "p6") and self.metric == "tcp"):
+        if self.metric not in (None, "tcp", "ttfb") or ((predictive or self.policy == "p5") and self.metric == "tcp"):
             raise ValueError("Unsupported policy latency metric")
 
 
@@ -182,7 +182,7 @@ class Settings:
 
 def _named_route(row, ttl, *, default_policy=None):
     policy = str(row["policy"] if default_policy is None else row.get("policy", default_policy)).lower()
-    strategy = row.get("ttl_strategy", "decision" if policy == "p6" else "fixed")
+    strategy = row.get("ttl_strategy", "decision" if policy in ("p6", "p6-v0") else "fixed")
     metric = row.get("metric")
     return NamedRoute(str(row["name"]).rstrip(".").lower(), policy, int(row.get("ttl", ttl)),
                       str(strategy).lower(), str(metric).lower() if metric is not None else None)

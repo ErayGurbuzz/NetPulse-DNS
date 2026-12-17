@@ -23,6 +23,8 @@ dns:
     - {name: p4-rule.lab.test, policy: p4, metric: ttfb, ttl_strategy: rule}
     - {name: p5-rule.lab.test, policy: p5, ttl_strategy: rule}
     - {name: p6-fixed.lab.test, policy: p6, ttl: 5, ttl_strategy: fixed}
+    - {name: p6-v0.lab.test, policy: p6-v0, ttl_strategy: decision}
+    - {name: p6-v0-fixed.lab.test, policy: p6-v0, ttl: 5, ttl_strategy: fixed}
 
 probe:
   interval_seconds: 2

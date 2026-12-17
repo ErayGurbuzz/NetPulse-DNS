@@ -1,0 +1,2 @@
+{"event": "scenario", "name": "stable-solo", "initial_delays_ms": {"app-a": 10, "app-b": 55, "app-c": 100}, "routes": ["p6-fixed.lab.test"], "seed": 262147, "interval_s": 1.25, "http_timeout_s": 1.0, "unix_time": 1797532493.231563}
+{"event": "client_started", "unix_time": 1797532508.4493766}

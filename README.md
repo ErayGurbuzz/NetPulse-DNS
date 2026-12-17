@@ -299,6 +299,16 @@ Yeni istemci JSONL'si `http_ms` toplam süresini korur. `tcp_connect_ms` TCP kur
 
 `p6-tahmin-ozeti.csv` tam ve sansürlü TTL pencerelerini, gerçekleşen probe TTFB sapmasını, MAE'yi ve erişilemeyen probe sayılarını ayrı verir. Duyarlılık tablosu, kayıtlı adayları 0, 30, 60 ve 90 ms·sn DNS maliyetleriyle yeniden puanlar. P6'nın çalışma zamanı parametreleri aynı kalır.
 
+Nihai deneyde kullanılan **P6-v1** mevcut P6'dır. **P6-v0**, aynı Kalman durumu ve sağlık kurallarıyla yalnızca belirsizlik cezasını çıkaran karşılaştırma rotasıdır. P6-v2 arşivdeki eşzamanlı TTFB farklarıyla çevrimdışı sınandı. Karar farkı görülmediği için ayrı bir çalışma zamanı politikası olarak eklenmedi.
+
+```powershell
+docker compose build dns
+python tools/experiment.py final --seeds 196613 262147 --interval 1.25 --http-timeout 1
+python tools/analyze.py "results/experiment-<tarih>-<kimlik>"
+```
+
+`final` profili iki tohumla altı 180 saniyelik senaryo ve tohum başına 60 saniyelik tek-rota kontrolü çalıştırır. Sabit TTL rota kıyasında her politika 5 saniye kullanır. Aynı politikanın dinamik ve sabit TTL sonuçları ayrı eşleştirilir. Birleşik istemci maliyeti başarısız istekleri 1.000 ms ile ağırlıklandırır. Ham başarısızlık oranı ve yalnız başarılı HTTP gecikmeleri ayrı kalır.
+
 ### P5 ve P6 kararları
 
 P5, her tur ve alternatif için `d = TTFB_mevcut − TTFB_aday` farkını kullanır. Önceki sekiz tura bakar ve en az üç eşzamanlı çiftten ölçek çıkarır. `σ = max(1 ms, std(d_geçmiş))`, `z = clip(d/σ, −3, 3)` ve `C = max(0, C + z − 0,5)`. `C > 5` olduğunda en yüksek birikime sahip adaya geçer ve birikimleri sıfırlar. Mevcut sunucu uygunluğunu kaybederse sağlıklı alternatife doğrudan geçer.

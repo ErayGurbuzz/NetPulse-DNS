@@ -12,11 +12,11 @@ from netpulse_dns.prober import ProbeMeasurement, ProbeMonitor
 BACKENDS = (Backend("A", "127.0.0.1"), Backend("B", "127.0.0.2"))
 
 
-def lab(*, policy, routes=(), p5=P5Settings(), p6=P6Settings()):
+def lab(*, policy, routes=(), p5=P5Settings(), p6=P6Settings(), k_fail=1):
     now = 0.0
     readings = {}
     settings = Settings("app.lab.test", "127.0.0.1", 1053, 5, BACKENDS, policy=policy,
-                        names=routes, probe=ProbeSettings(k_fail=1, k_rise=1), p5=p5, p6=p6,
+                        names=routes, probe=ProbeSettings(k_fail=k_fail, k_rise=1), p5=p5, p6=p6,
                         ttl_strategy="decision" if policy == "p6" else "fixed")
 
     def checker(backend, config):
@@ -118,6 +118,30 @@ def test_p6_prefers_stability_at_similar_latency_and_query_cost_changes_ttl():
     assert volatile["uncertainty_ms"] > stable["uncertainty_ms"]
     assert decision.backend_id == "B" and decision.ttl == 30
     assert cheaper_dns.select(context()).ttl == 5
+
+
+def test_p6_v0_removes_only_uncertainty_and_keeps_health_and_ties():
+    v0 = NamedRoute("v0.lab.test", "p6-v0", ttl_strategy="decision")
+    fixed = NamedRoute("fixed-v0.lab.test", "p6-v0", ttl=5)
+    _, responder, run, ask, context = lab(policy="p6", routes=(v0, fixed), k_fail=2)
+    run(10, 10)
+    assert ask(v0.name) == (BACKENDS[0].address, 5)
+    run(10, 10)
+    run(10, 10)
+    assert ask(v0.name) == (BACKENDS[0].address, 30)
+    assert ask(fixed.name) == (BACKENDS[0].address, 5)
+    run(None, 10)
+    decision = responder.policies[v0.name].select(context())
+    legacy = responder.policies["app.lab.test"].select(context())
+    for a, b in zip(decision.meta["candidates"], legacy.meta["candidates"]):
+        assert a["risk_ms"] == b["risk_ms"]
+        assert a["cost_ms"] == pytest.approx(b["cost_ms"] - b["uncertainty_ms"])
+    assert {r["risk_rate_ms_per_s"] for r in decision.meta["candidates"] if r["backend"] == "A"} == {4}
+    run(None, 10)
+    assert ask(v0.name) == (BACKENDS[1].address, 30)
+    run(None, None)
+    run(None, None)
+    assert ask(v0.name) == (None, RCODE.SERVFAIL)
 
 
 def test_ttfb_comparison_routes_share_signal_and_rule_ttl():

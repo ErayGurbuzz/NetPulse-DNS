@@ -1,0 +1,2 @@
+{"event": "scenario", "name": "near", "initial_delays_ms": {"app-a": 35, "app-b": 38, "app-c": 80}, "routes": ["p4-fixed.lab.test", "p4-rule.lab.test", "p6-fixed.lab.test", "p6-v0-fixed.lab.test", "p6.lab.test", "p6-v0.lab.test"], "seed": 196613, "interval_s": 1.25, "http_timeout_s": 1.0, "unix_time": 1797530212.1639268}
+{"event": "client_started", "unix_time": 1797530226.9130697}

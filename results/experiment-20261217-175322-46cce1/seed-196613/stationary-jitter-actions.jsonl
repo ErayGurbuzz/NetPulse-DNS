@@ -1,0 +1,6 @@
+{"event": "scenario", "name": "stationary-jitter", "initial_delays_ms": {"app-a": 25, "app-b": 25, "app-c": 90}, "routes": ["p4-fixed.lab.test", "p4-rule.lab.test", "p6-fixed.lab.test", "p6-v0-fixed.lab.test", "p6.lab.test", "p6-v0.lab.test"], "seed": 196613, "interval_s": 1.25, "http_timeout_s": 1.0, "unix_time": 1797530611.0923038}
+{"event": "client_started", "unix_time": 1797530625.7677696}
+{"event": "netem", "service": "app-a", "values": [25, 10], "planned_s": 4, "started_s": 4.000498800000059, "unix_time": 1797530629.7682788}
+{"event": "action_completed", "action": "netem", "service": "app-a", "effect_unix_time": 1797530630.0082064, "netem_seed": 196613, "unix_time": 1797530630.0082142}
+{"event": "netem", "service": "app-b", "values": [25, 10], "planned_s": 4, "started_s": 4.244318700002623, "unix_time": 1797530630.0120957}
+{"event": "action_completed", "action": "netem", "service": "app-b", "effect_unix_time": 1797530630.3015535, "netem_seed": 268632069, "unix_time": 1797530630.3015606}

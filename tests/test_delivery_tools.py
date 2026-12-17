@@ -3,6 +3,7 @@ import json
 
 from tools.analyze import Run, metrics, outage_rows, predictive_windows
 from tools.dashboard import EventView
+from tools.diagnose_pairs import increments, staleness
 
 
 def test_report_excludes_failed_http_latency_and_matches_dns_windows():
@@ -72,3 +73,12 @@ def test_p6_window_counts_failure_and_omits_partial_error():
     full, censored = predictive_windows(run)
     assert full["complete"] and (full["successful"], full["unavailable"], full["absolute_error_ms"]) == (1, 1, 2)
     assert not censored["complete"] and censored["successful"] == 2 and censored["absolute_error_ms"] is None
+
+
+def test_diagnostic_skips_missing_probes_and_time_slots_and_handles_zero_variance():
+    d = {1: 5, 2: 7, 4: 9, 5: 11, 6: 17}
+    rounds = {i: {"scheduled_at": 2*i+(2 if i >= 5 else 0)} for i in d}
+    assert increments(d, rounds, 1, 2) == [2, 6]
+    assert increments(d, rounds, 2, 2) == []
+    assert staleness(0, 0, 0, 5) == staleness(4, 0, 0, 30) == 0
+    assert staleness(0, 1, 1, 30) > staleness(0, 1, 1, 5) > 0

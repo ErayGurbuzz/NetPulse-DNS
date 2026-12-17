@@ -39,6 +39,19 @@ FOLLOWUP = {
     "outage": (94, (10, 55, 100), ((7, "stop", "app-a"), (20, "start", "app-a"))),
     "outage-late": (94, (10, 55, 100), ((53, "stop", "app-a"), (66, "start", "app-a"))),
 }
+FINAL = {
+    "stable": (180, (10, 55, 100), ()),
+    "near": (180, (35, 38, 80), ()),
+    "jitter": (180, (25, 30, 90), ((4, "netem", "app-a", 25, 15), (45, "netem", "app-a", 60, 15),
+                                   (90, "netem", "app-a", 12, 8), (135, "netem", "app-a", 45, 15))),
+    "stationary-jitter": (180, (25, 25, 90), ((4, "netem", "app-a", 25, 10),
+                                             (4, "netem", "app-b", 25, 10))),
+    "outage": (180, (10, 55, 100), ((7, "stop", "app-a"), (20, "start", "app-a"))),
+    "outage-late": (180, (10, 55, 100), ((53, "stop", "app-a"), (66, "start", "app-a"))),
+    "stable-solo": (60, (10, 55, 100), ()),
+}
+FINAL_ROUTES = ("p4-fixed.lab.test", "p4-rule.lab.test", "p6-fixed.lab.test",
+                "p6-v0-fixed.lab.test", "p6.lab.test", "p6-v0.lab.test")
 
 DOCKER = ("docker", "compose")
 
@@ -170,7 +183,10 @@ def run_client(name, routes, interval, output, seconds, actions, baseline, stopp
                         started_s=monotonic() - started_at)
                     effect_at = None
                     if action == "netem":
-                        shape(service, *values, seed=seed)
+                        # Negatif kontrolde eşit dağılım, ayrı paket gecikmesi dizileri.
+                        used_seed = (seed ^ 0x10000000 if seed is not None and name == "stationary-jitter"
+                                     and service == "app-b" else seed)
+                        shape(service, *values, seed=used_seed)
                     elif action == "http":
                         delayed.add(service)
                         http_delay(service, *values)
@@ -184,7 +200,8 @@ def run_client(name, routes, interval, output, seconds, actions, baseline, stopp
                         effect_at = container_event_time(service, "StartedAt")
                         shape(service, baseline[service])
                     log(event="action_completed", action=action, service=service,
-                        effect_unix_time=time() if effect_at is None else effect_at)
+                        effect_unix_time=time() if effect_at is None else effect_at,
+                        **({"netem_seed": used_seed} if action == "netem" and len(values) > 1 else {}))
                 if process.wait(timeout=count * max(interval, 7) + 10):
                     raise RuntimeError("Deney istemcisi hata ile sonlandı")
                 saved.result()
@@ -196,7 +213,7 @@ def run_client(name, routes, interval, output, seconds, actions, baseline, stopp
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scenario", choices=(*SCENARIOS, "all", "followup"))
+    parser.add_argument("scenario", choices=(*SCENARIOS, "all", "followup", "final"))
     parser.add_argument("--routes", nargs="+")
     parser.add_argument("--interval", type=float, default=1)
     parser.add_argument("--http-timeout", type=float, default=3)
@@ -204,6 +221,9 @@ def main():
     args = parser.parse_args()
     if args.scenario == "followup" and args.seeds is None:
         args.seeds = [104729, 130363, 155921]
+    final = args.scenario == "final"
+    if final and args.seeds is None:
+        args.seeds = [196613, 262147]
     if not isfinite(args.interval) or args.interval <= 0:
         parser.error("--interval must be positive and finite")
     if not isfinite(args.http_timeout) or args.http_timeout <= 0:
@@ -215,14 +235,17 @@ def main():
     output.mkdir(parents=True)
     print(output, flush=True)
     followup = args.scenario == "followup"
-    scenarios = FOLLOWUP if followup else SCENARIOS if args.scenario == "all" else {
+    scenarios = FINAL if final else FOLLOWUP if followup else SCENARIOS if args.scenario == "all" else {
         args.scenario: SCENARIOS[args.scenario]}
-    defaults = ("p1.lab.test", "p2.lab.test", *DEFAULT_ROUTES) if followup else DEFAULT_ROUTES
+    defaults = FINAL_ROUTES if final else ("p1.lab.test", "p2.lab.test", *DEFAULT_ROUTES) if followup else DEFAULT_ROUTES
     routes = tuple(dict.fromkeys(args.routes or defaults))
+    route_overrides = {"stable-solo": ("p6-fixed.lab.test",)} if final else {}
     for file in ("lab.yaml", "unbound.conf"):
         copyfile(ROOT / "config" / file, output / file)
     plan = dict(routes=routes, scenarios=scenarios, profile=args.scenario,
                 seeds=args.seeds, interval_s=args.interval, http_timeout_s=args.http_timeout)
+    if route_overrides:
+        plan["route_overrides"] = route_overrides
     (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     compose("up", "-d", "--wait", "--no-build", timeout=60)
     for seed in args.seeds or (None,):
@@ -230,7 +253,7 @@ def main():
         run_dir.mkdir(exist_ok=True)
         for name, scenario in scenarios.items():
             print(f"{seed}: {name}", flush=True)
-            run_scenario(name, routes, args.interval, run_dir, seed, args.http_timeout, scenario)
+            run_scenario(name, route_overrides.get(name, routes), args.interval, run_dir, seed, args.http_timeout, scenario)
 
 
 if __name__ == "__main__":
