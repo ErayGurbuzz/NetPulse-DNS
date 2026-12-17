@@ -1,0 +1,8 @@
+﻿route,label,runs,requests,http_mean_ms,http_median_ms,http_p95_ms,failures,failure_pct,authoritative_queries,queries_per_100_requests,resolver_positive_answers,resolver_inferred_hits,resolver_hit_pct,unmatched_authority_queries,authority_server_changes,dns_ip_changes,http_server_changes,includes_rr_rotations
+p1.lab.test,P1,18,1386,122.9212,112.37052,261.4319,21,1.51515,288,20.77922,1386,1098,79.22078,0,270,270,267,True
+p2.lab.test,P2,18,1386,123.54101,112.47265,261.47425,15,1.08225,288,20.77922,1386,1098,79.22078,0,267,267,264,True
+p4-fixed.lab.test,P4 · 5 sn,18,1386,56.80898,47.38763,114.4428,37,2.66955,288,20.77922,1386,1098,79.22078,0,25,25,25,False
+p4-rule.lab.test,P4 · kural,18,1386,62.51325,57.94374,116.47839,48,3.4632,85,6.13276,1386,1301,93.86724,0,11,11,11,False
+p5-rule.lab.test,P5 · kural,18,1386,67.273,67.58494,115.96201,48,3.4632,96,6.92641,1386,1290,93.07359,0,15,15,15,False
+p6-fixed.lab.test,P6 · 5 sn,18,1386,58.14946,61.2807,114.26909,37,2.66955,288,20.77922,1386,1098,79.22078,0,24,24,24,False
+p6.lab.test,P6 · ortak,18,1386,62.49668,61.5176,116.97324,48,3.4632,72,5.19481,1386,1314,94.80519,0,12,12,12,False

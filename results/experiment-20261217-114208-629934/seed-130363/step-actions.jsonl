@@ -1,0 +1,4 @@
+{"event": "scenario", "name": "step", "initial_delays_ms": {"app-a": 10, "app-b": 55, "app-c": 100}, "routes": ["p1.lab.test", "p2.lab.test", "p4-fixed.lab.test", "p4-rule.lab.test", "p5-rule.lab.test", "p6-fixed.lab.test", "p6.lab.test"], "seed": 130363, "interval_s": 1.25, "http_timeout_s": 1.0, "unix_time": 1797508783.7497542}
+{"event": "client_started", "unix_time": 1797508799.1167874}
+{"event": "netem", "service": "app-a", "values": [130], "planned_s": 12, "started_s": 12.000469700011308, "unix_time": 1797508811.117262}
+{"event": "action_completed", "action": "netem", "service": "app-a", "effect_unix_time": 1797508811.437783, "unix_time": 1797508811.43779}

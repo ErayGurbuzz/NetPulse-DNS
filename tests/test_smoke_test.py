@@ -1,5 +1,7 @@
 import importlib.util
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 import pytest
 
@@ -51,8 +53,9 @@ def test_measurement_keeps_cached_ip_and_ttl_on_http_failure(smoke, monkeypatch)
     reply.add_answer(RR("p6.lab.test", ttl=9, rdata=A("127.0.0.1")))
     monkeypatch.setattr(smoke, "query_dns", lambda *args: reply)
 
-    def interrupted(ip, port, *, timeout):
+    def interrupted(ip, port, *, timeout, timings):
         assert timeout == 1
+        timings["tcp_connect_ms"] = 4
         raise IncompleteRead(b"")
 
     monkeypatch.setattr(smoke, "check_backend", interrupted)
@@ -60,3 +63,27 @@ def test_measurement_keeps_cached_ip_and_ttl_on_http_failure(smoke, monkeypatch)
     assert (result["ip"], result["ttl"], result["rcode"]) == ("127.0.0.1", 9, "NOERROR")
     assert result["backend"] is None and result["error"].startswith("HTTP:")
     assert result["dns_ms"] >= 0 and result["http_ms"] >= 0
+    assert result["tcp_connect_ms"] == 4
+    assert result["http_ttfb_ms"] is None and result["http_body_ms"] is None
+
+
+def test_check_backend_records_each_completed_http_stage(smoke):
+    class Health(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"server":"A","status":"UP"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Health) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            timings = {}
+            assert smoke.check_backend("127.0.0.1", server.server_port, timings=timings) == ("A", "UP")
+            assert set(timings) == {"tcp_connect_ms", "http_ttfb_ms", "http_body_ms"}
+            assert all(value >= 0 for value in timings.values())
+        finally:
+            server.shutdown()
+            thread.join()

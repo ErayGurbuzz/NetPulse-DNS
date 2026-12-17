@@ -287,6 +287,18 @@ python tools/analyze.py "results/experiment-<tarih>-<kimlik>"
 
 `analysis/` altındaki CSV'ler koşu ve senaryo sonuçlarını, havuzlanmış sonuçları, TTL dağılımını, arıza zamanlarını ve P6–P4 kural TTL eşleşmelerini içerir. HTTP ortalama, medyan ve P95 yalnızca başarılı HTTP sürelerinden hesaplanır. Resolver isabetleri, aynı DNS adı ve istemci sorgu zaman penceresinde yetkili sorgu görülmeyen başarılı DNS yanıtlarından hesaplanır. P1/P2 sunucu değişim sayıları doğal Round Robin adımlarını içerir.
 
+Teknik denetim sonrası hedefli doğrulama için istemci imajını güncelleyin ve `followup` profilini kullanın. Profil 94 saniyelik kararlı, yakın, dalgalı, basamak ve iki arıza fazından oluşur. Üç tekrar, servis başlatma ve temizleme dahil yaklaşık yarım saat sürer.
+
+```powershell
+docker compose --profile tools build client
+python tools/experiment.py followup --seeds 104729 130363 155921 --interval 1.25 --http-timeout 1
+python tools/analyze.py "results/experiment-<tarih>-<kimlik>"
+```
+
+Yeni istemci JSONL'si `http_ms` toplam süresini korur. `tcp_connect_ms` TCP kurulumunu, `http_ttfb_ms` TCP kurulduktan sonraki ilk baytı ve `http_body_ms` başlık ayrıştırıldıktan sonraki uygulama okumasını gösterir. Tamamlanmamış aşamalar `null` kalır. Başlık ayrıştırma ve JSON işleme gibi süreler toplamda bulunur. Bu alanları içermeyen eski kayıtlar analiz edilebilir.
+
+`p6-tahmin-ozeti.csv` tam ve sansürlü TTL pencerelerini, gerçekleşen probe TTFB sapmasını, MAE'yi ve erişilemeyen probe sayılarını ayrı verir. Duyarlılık tablosu, kayıtlı adayları 0, 30, 60 ve 90 ms·sn DNS maliyetleriyle yeniden puanlar. P6'nın çalışma zamanı parametreleri aynı kalır.
+
 ### P5 ve P6 kararları
 
 P5, her tur ve alternatif için `d = TTFB_mevcut − TTFB_aday` farkını kullanır. Önceki sekiz tura bakar ve en az üç eşzamanlı çiftten ölçek çıkarır. `σ = max(1 ms, std(d_geçmiş))`, `z = clip(d/σ, −3, 3)` ve `C = max(0, C + z − 0,5)`. `C > 5` olduğunda en yüksek birikime sahip adaya geçer ve birikimleri sıfırlar. Mevcut sunucu uygunluğunu kaybederse sağlıklı alternatife doğrudan geçer.

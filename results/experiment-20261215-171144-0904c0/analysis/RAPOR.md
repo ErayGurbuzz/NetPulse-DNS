@@ -54,12 +54,14 @@ Kararlı senaryonun her tekrarında iki politika da A’yı seçti. Buna rağmen
 
 | Politika | A DOWN iken alternatif HTTP gözlenen koşu | Tespitten sonra ilk alternatif medyanı (sn) | Yetkili karar → başarılı HTTP medyanı (sn) |
 | --- | --- | --- | --- |
+| P1 | 3/3 | 0,64 | 5,11 |
+| P2 | 3/3 | 0,64 | 5,11 |
 | P4 · kural | 1/3 | 2,39 | 0,11 |
 | P6 · ortak | 1/3 | 1,14 | 0,12 |
 | P4 · 5 sn | 3/3 | 1,89 | 0,12 |
 | P6 · 5 sn | 3/3 | 1,90 | 0,11 |
 
-Arıza tespiti tanımı, A'nın Docker tarafından durdurulduğu an ile A'yı DOWN yapan turun yayımlanması arasındaki süredir. İlk alternatif için yalnızca A tekrar UP olmadan gerçekleşen başarılı HTTP bağlantıları kullanıldı. Başarılı bağlantının tamamlanma anı, yetkili karar ve resolver yanıtından ayrı ölçüldü. '—' birleşik zaman penceresinde gözlem bulunmadığını gösterir.
+Arıza tespiti, A'nın Docker tarafından durdurulmasından DOWN turunun yayımlanmasına kadar ölçüldü. Üstteki medyanlar, DNS yanıtı ve başarılı HTTP bitişi DOWN–UP penceresinde olan ilk alternatif isteği kullanır. P1 ve P2'nin B kaydı DOWN öncesinde verilmişti. Bu nedenle yaklaşık 5,11 saniyelik yetkili karar → HTTP süresi, istemcinin önbellekte aynı B kaydını kullanmaya devam ettiği süreyi de kapsar. Fiziksel duruştan sonra başlatılan ilk başarılı alternatif HTTP, üç tohumun sırasıyla P1 için 6,426 / 7,627 / 6,430 ve P2 için 6,426 / 7,627 / 6,431. saniyesinde tamamlandı. Bu zamanlar istemci başlangıcına göredir. [Arıza tablosu](ariza-zamanlari.csv)
 
 Gray Failure sırasında A UP kaldı. Yapay gecikme etkisi görülen 30 örnekte medyan TCP 10,78 ms, HTTP TTFB 211,32 ms idi. Tablolardaki istemci HTTP süreleri yeni TCP bağlantısı, HTTP yanıtı ve gövde okumasını kapsar.
 

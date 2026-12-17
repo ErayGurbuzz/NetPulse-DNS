@@ -1,0 +1,8 @@
+﻿scenario,complete,censored,scorable,healthy_scorable,complete_windows_with_unavailability,unavailable_probes,completed_probes,mae_ms,bias_ms,healthy_mae_ms,healthy_bias_ms
+stable,9,3,9,9,0,0,132,0.22584,0.19224,0.22584,0.19224
+near,9,3,9,9,0,0,133,0.15521,0.00837,0.15521,0.00837
+jitter,9,3,9,9,0,0,121,4.82632,2.99141,4.82632,2.99141
+step,9,3,9,9,0,0,133,23.5453,23.25619,23.5453,23.25619
+outage,9,3,9,6,3,18,133,0.28974,0.01989,0.40139,0.06305
+outage-late,9,3,9,6,3,9,133,0.27747,-0.13733,0.11979,0.02142
+all,54,18,54,48,6,27,785,4.88665,4.38846,5.45627,4.9696

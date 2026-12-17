@@ -3,19 +3,14 @@
 Run from the Docker network via: docker compose run --rm client
 """
 import argparse
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException
 import json
 from math import isfinite
 import os
 import socket
 import time
-from urllib.error import URLError
-from urllib.request import ProxyHandler, Request, build_opener
 
 from dnslib import DNSError, DNSRecord, QTYPE, RCODE
-
-HTTP = build_opener(ProxyHandler({}))
-
 
 def query_dns(host: str, port: int, name: str) -> DNSRecord:
     question = DNSRecord.question(name, qtype="A")
@@ -42,12 +37,30 @@ def lookup(host: str, port: int, name: str) -> str:
     return str(address_record(query_dns(host, port, name)).rdata)
 
 
-def check_backend(ip: str, port: int, *, timeout: float = 3) -> tuple[str, str]:
-    # Her örnek DNS yanıtındaki IP'ye yeni bir HTTP bağlantısı açar.
-    request = Request(f"http://{ip}:{port}/health",
-                      headers={"User-Agent": "NetPulse-DNS", "Connection": "close"})
-    with HTTP.open(request, timeout=timeout) as response:
-        data = json.loads(response.read().decode("utf-8"))
+def check_backend(ip: str, port: int, *, timeout: float = 3, timings=None) -> tuple[str, str]:
+    """Yeni TCP bağlantısında ilk baytı ve yanıt gövdesinin okuma süresini ölç."""
+    connection = HTTPConnection(ip, port, timeout=timeout)
+    if timings is None:
+        timings = {}
+    try:
+        started = time.monotonic()
+        connection.connect()
+        timings["tcp_connect_ms"] = (time.monotonic() - started) * 1000
+        started = time.monotonic()
+        connection.request("GET", "/health", headers={"User-Agent": "NetPulse-DNS", "Connection": "close"})
+        # İlk baytı tüketmeden ölç. HTTP ayrıştırıcısı durum satırını ve başlıkları okumaya devam eder.
+        if not connection.sock.recv(1, socket.MSG_PEEK):
+            raise HTTPException("Sunucu HTTP yanıtı göndermeden bağlantıyı kapattı")
+        timings["http_ttfb_ms"] = (time.monotonic() - started) * 1000
+        with connection.getresponse() as response:
+            if not 200 <= response.status < 300:
+                raise HTTPException(f"HTTP durum kodu {response.status}")
+            started = time.monotonic()
+            body = response.read()
+            timings["http_body_ms"] = (time.monotonic() - started) * 1000
+        data = json.loads(body.decode("utf-8"))
+    finally:
+        connection.close()
     if not isinstance(data, dict) or not isinstance(data.get("server"), str):
         raise ValueError("Unexpected HTTP health response")
     return data["server"], data["status"]
@@ -57,7 +70,8 @@ def measure_request(host: str, port: int, name: str, http_port: int, http_timeou
     """İstemcinin DNS yanıtını, TTL'yi ve gerçek HTTP sonucunu birlikte kaydet."""
     start = time.monotonic()
     result = dict(event="request", name=name, resolver=host, started_at=start, ttl=None, ip=None,
-                  backend=None, rcode=None, dns_ms=None, http_ms=None, error=None)
+                  backend=None, rcode=None, dns_ms=None, http_ms=None, error=None,
+                  tcp_connect_ms=None, http_ttfb_ms=None, http_body_ms=None)
     try:
         reply = query_dns(host, port, name)
         result["rcode"] = RCODE[reply.header.rcode]
@@ -72,7 +86,7 @@ def measure_request(host: str, port: int, name: str, http_port: int, http_timeou
     if result["ip"] is not None:
         http_start = time.monotonic()
         try:
-            server, status = check_backend(result["ip"], http_port, timeout=http_timeout)
+            server, status = check_backend(result["ip"], http_port, timeout=http_timeout, timings=result)
             result["backend"] = server
             if status != "UP":
                 raise RuntimeError(f"Backend {server} returned {status}")
@@ -145,7 +159,7 @@ def main(argv=None):
             if expected is not None and backend != expected[index - 1]:
                 raise RuntimeError(f"Expected {expected[index - 1]}, got {backend}")
             print(f"{index:<3} {ip:<16} {backend:<8} {health}", flush=True)
-        except (OSError, DNSError, HTTPException, URLError, RuntimeError, ValueError, KeyError) as exc:
+        except (OSError, DNSError, HTTPException, RuntimeError, ValueError, KeyError) as exc:
             failures += 1
             print(f"{index:<3} {ip:<16} {backend:<8} ERROR: {exc}", flush=True)
         if index < args.count:

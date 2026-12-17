@@ -30,6 +30,16 @@ SCENARIOS = {
     "ttl": (36, (10, 55, 100), ((6, "netem", "app-a", 130),)),
 }
 
+# 94 saniye, 30 saniyelik TTL için üç tam ufka ve sonraki sorguya yer bırakır.
+FOLLOWUP = {
+    "stable": (94, (10, 55, 100), ()),
+    "near": (94, (35, 38, 80), ()),
+    "jitter": (94, (25, 30, 90), ((4, "netem", "app-a", 25, 15),)),
+    "step": (94, (10, 55, 100), ((12, "netem", "app-a", 130),)),
+    "outage": (94, (10, 55, 100), ((7, "stop", "app-a"), (20, "start", "app-a"))),
+    "outage-late": (94, (10, 55, 100), ((53, "stop", "app-a"), (66, "start", "app-a"))),
+}
+
 DOCKER = ("docker", "compose")
 
 
@@ -94,8 +104,8 @@ for line in lines:
     path.write_text(compose("exec", "-T", "dns", "python", "-c", code, capture=True), encoding="utf-8")
 
 
-def run_scenario(name, routes, interval, output, seed, http_timeout):
-    seconds, initial, actions = SCENARIOS[name]
+def run_scenario(name, routes, interval, output, seed, http_timeout, scenario):
+    seconds, initial, actions = scenario
     if name == "ttl":
         routes = (*routes, "p4-ttl30.lab.test") if "p4-ttl30.lab.test" not in routes else routes
     baseline = dict(zip(BACKENDS, initial))
@@ -186,12 +196,14 @@ def run_client(name, routes, interval, output, seconds, actions, baseline, stopp
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scenario", choices=(*SCENARIOS, "all"))
+    parser.add_argument("scenario", choices=(*SCENARIOS, "all", "followup"))
     parser.add_argument("--routes", nargs="+")
     parser.add_argument("--interval", type=float, default=1)
     parser.add_argument("--http-timeout", type=float, default=3)
     parser.add_argument("--seeds", type=int, nargs="+", help="Repeat with these NetEm jitter seeds")
     args = parser.parse_args()
+    if args.scenario == "followup" and args.seeds is None:
+        args.seeds = [104729, 130363, 155921]
     if not isfinite(args.interval) or args.interval <= 0:
         parser.error("--interval must be positive and finite")
     if not isfinite(args.http_timeout) or args.http_timeout <= 0:
@@ -202,20 +214,23 @@ def main():
     output = ROOT / "results" / f"experiment-{stamp}-{uuid4().hex[:6]}"
     output.mkdir(parents=True)
     print(output, flush=True)
-    names = SCENARIOS if args.scenario == "all" else (args.scenario,)
-    routes = tuple(dict.fromkeys(args.routes or DEFAULT_ROUTES))
+    followup = args.scenario == "followup"
+    scenarios = FOLLOWUP if followup else SCENARIOS if args.scenario == "all" else {
+        args.scenario: SCENARIOS[args.scenario]}
+    defaults = ("p1.lab.test", "p2.lab.test", *DEFAULT_ROUTES) if followup else DEFAULT_ROUTES
+    routes = tuple(dict.fromkeys(args.routes or defaults))
     for file in ("lab.yaml", "unbound.conf"):
         copyfile(ROOT / "config" / file, output / file)
-    plan = dict(routes=routes, scenarios={name: SCENARIOS[name] for name in names},
+    plan = dict(routes=routes, scenarios=scenarios, profile=args.scenario,
                 seeds=args.seeds, interval_s=args.interval, http_timeout_s=args.http_timeout)
     (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     compose("up", "-d", "--wait", "--no-build", timeout=60)
     for seed in args.seeds or (None,):
         run_dir = output if seed is None else output / f"seed-{seed}"
         run_dir.mkdir(exist_ok=True)
-        for name in names:
+        for name, scenario in scenarios.items():
             print(f"{seed}: {name}", flush=True)
-            run_scenario(name, routes, args.interval, run_dir, seed, args.http_timeout)
+            run_scenario(name, routes, args.interval, run_dir, seed, args.http_timeout, scenario)
 
 
 if __name__ == "__main__":

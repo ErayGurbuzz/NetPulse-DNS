@@ -22,10 +22,16 @@ LABELS = {
     FIXED: "P4 · 5 sn", LONG: "P4 · 30 sn", P4_RULE: "P4 · kural",
     "p5-rule.lab.test": "P5 · kural", "p6-fixed.lab.test": "P6 · 5 sn",
 }
+BASE_COLORS = dict(P1="#4b6072", P2="#a75b16", P3="#187a70", P4="#6553a2", P5="#a2446f", P6="#25679f")
+VARIANTS = {
+    FIXED: (.36, "o", "--"), LONG: (.53, "s", ":"), P4_RULE: (0, "^", "-"),
+    "p4.lab.test": (.16, "^", "-."), "p5.lab.test": (.30, "o", "--"),
+    "p5-rule.lab.test": (0, "P", "-"), "p6-fixed.lab.test": (.36, "s", "--"), P6: (0, "D", "-"),
+}
 SCENARIOS = {
     "stable": "Kararlı", "jitter": "Dalgalanma", "near": "Yakın performans",
     "gradual": "Kademeli bozulma", "step": "Ani değişim", "outage": "Arıza",
-    "gray": "Gray Failure", "ttl": "TTL karşılaştırması",
+    "gray": "Gray Failure", "ttl": "TTL karşılaştırması", "outage-late": "Arıza · geç faz",
 }
 
 
@@ -176,27 +182,36 @@ def outage_rows(run, backend_ips):
     assert stopped <= down < up and restarted <= up
     for route, rows in run.requests.items():
         first_dns = first_http = origin = None
-        if route != "p1.lab.test":
-            # A tekrar sağlıklı olmadan önce görülen ilk alternatif yanıtı ara.
-            fresh = [r for r in rows if down <= r["dns_finished_at"] - run.origin < up]
-            first_dns = next((r["dns_finished_at"] - run.origin for r in fresh
-                              if r["ip"] and r["ip"] != backend_ips["A"]), None)
-            result = next((r for r in fresh if r["backend"] in ("B", "C") and not r["error"]
-                           and r["http_finished_at"] - run.origin < up), None)
-            if result:
-                first_http = result["http_finished_at"] - run.origin
-                origin = next((r["decision_at"] - run.origin for r in run.decisions[route]
-                               if down <= r["decision_at"] - run.origin <= result["dns_finished_at"] - run.origin
-                               and r["backend"] == result["backend"]), None)
+        # Aynı pencereyi RR dahil bütün rotalara uygula. Önbellekteki alternatif de gözlemdir.
+        fresh = [r for r in rows if down <= r["dns_finished_at"] - run.origin < up]
+        first_dns = next((r["dns_finished_at"] - run.origin for r in fresh
+                          if r["ip"] and r["ip"] != backend_ips["A"]), None)
+        result = next((r for r in fresh if r["backend"] in ("B", "C") and not r["error"]
+                       and r["http_finished_at"] - run.origin < up), None)
+        if result:
+            first_http = result["http_finished_at"] - run.origin
+            latest = next((r for r in reversed(run.decisions[route])
+                           if r["decision_at"] <= result["dns_finished_at"]), None)
+            if latest and latest["backend"] == result["backend"]:
+                origin = latest["decision_at"] - run.origin
+        early = next((r["http_finished_at"] - run.origin for r in rows
+                      if stopped <= r["started_at"] - run.origin and r["http_finished_at"] - run.origin < up
+                      and r["backend"] in ("B", "C") and not r["error"]), None)
         returned = next((r["http_finished_at"] - run.origin for r in rows if r["backend"] == "A"
                          and r["error"] is None and r["http_finished_at"] - run.origin >= restarted), None)
+        preceding = next((r for r in reversed(run.decisions[route])
+                          if r["decision_at"] - run.origin < stopped), None)
+        remaining = (max(0, preceding["decision_at"] - run.origin + preceding["ttl"] - stopped)
+                     if preceding and preceding["ttl"] is not None else None)
         yield dict(
             seed=run.seed, route=route, stop_at_s=stopped, down_at_s=down, restart_at_s=restarted, up_at_s=up,
             detection_after_stop_s=down-stopped, recovery_after_restart_s=up-restarted,
             first_alternate_dns_at_s=first_dns, first_alternate_http_at_s=first_http,
             client_alternate_after_detection_s=None if first_http is None else first_http-down,
             authority_to_client_http_s=None if origin is None else first_http-origin,
-            first_returned_to_a_at_s=returned,
+            first_returned_to_a_at_s=returned, first_alternate_started_after_stop_http_at_s=early,
+            authority_backend_before_stop=preceding["backend"] if preceding else None,
+            authority_ttl_remaining_at_stop_s=remaining,
         )
 
 
@@ -206,6 +221,75 @@ def save_csv(path, rows):
             writer = csv.DictWriter(stream, rows[0].keys())
             writer.writeheader()
             writer.writerows({k: round(v, 5) if isinstance(v, float) else v for k, v in row.items()} for row in rows)
+
+
+def predictive_windows(run):
+    """Yalnız TTL içinde başlayan ve tamamlanmış turla yayımlanan probe'ları değerlendir."""
+    rounds = {r["round_id"]: r["finished_at"] for r in run.events if r["event_type"] == "probe_round"}
+    samples = [r for r in run.events if r["event_type"] == "probe_sample" and r["round_id"] in rounds]
+    end = min(max(rounds.values()), max(r["http_finished_at"] for rows in run.requests.values() for r in rows))
+    for decision in run.decisions.get(P6, ()):
+        host, ttl, at = (decision[k] for k in ("backend", "ttl", "decision_at"))
+        if not host or ttl is None:
+            continue
+        chosen = next(r for r in decision["meta"]["candidates"] if (r["backend"], r["ttl"]) == (host, ttl))
+        boundary = at + ttl
+        complete = boundary <= end
+        future = [r for r in samples if r["backend"] == host and at <= r["started_at"]
+                  and rounds[r["round_id"]] < boundary and rounds[r["round_id"]] <= end]
+        values = [r["http_ttfb_ms"] for r in future if r["success"] and r["http_ttfb_ms"] is not None]
+        actual = mean(values) if values else None
+        # Kısmi pencere için tanısal ortalama saklanır. Hata hesabına yalnız tam pencere girer.
+        error = actual - chosen["mean_ms"] if complete and actual is not None else None
+        yield dict(seed=run.seed, scenario=run.case, sequence=decision["sequence"], backend=host,
+                   decision_at_s=at-run.origin, ttl_s=ttl, window_end_s=boundary-run.origin,
+                   cutoff_s=end-run.origin, complete=complete, probes=len(future), successful=len(values),
+                   unavailable=sum(not r["success"] for r in future),
+                   predicted_ms=chosen["mean_ms"], observed_success_ms=actual,
+                   signed_error_ms=error, absolute_error_ms=abs(error) if error is not None else None)
+
+
+def predictive_tables(output, runs, query_cost):
+    windows = [row for run in runs for row in predictive_windows(run)]
+    if not windows:
+        return [], []
+    save_csv(output / "p6-pencereler.csv", windows)
+    grouped = defaultdict(list)
+    for row in windows:
+        grouped[row["scenario"]].append(row)
+    summary = []
+    for scenario, rows in (*grouped.items(), ("all", windows)):
+        full = [r for r in rows if r["complete"]]
+        # Erişilemeyen probe'ları sıfır gecikme sayma. Hatasız pencereleri ayrıca özetle.
+        valid = [r for r in full if r["signed_error_ms"] is not None]
+        healthy = [r for r in valid if r["unavailable"] == 0]
+        avg = lambda records, key: mean(r[key] for r in records) if records else None
+        summary.append(dict(scenario=scenario, complete=len(full), censored=len(rows)-len(full),
+                            scorable=len(valid), healthy_scorable=len(healthy),
+                            complete_windows_with_unavailability=sum(r["unavailable"] > 0 for r in full),
+                            unavailable_probes=sum(r["unavailable"] for r in full),
+                            completed_probes=sum(r["probes"] for r in full),
+                            mae_ms=avg(valid, "absolute_error_ms"), bias_ms=avg(valid, "signed_error_ms"),
+                            healthy_mae_ms=avg(healthy, "absolute_error_ms"),
+                            healthy_bias_ms=avg(healthy, "signed_error_ms")))
+    save_csv(output / "p6-tahmin-ozeti.csv", summary)
+    sensitivity = []
+    for run in runs:
+        for d in run.decisions.get(P6, ()):
+            # Aynı karar bağlamını yeniden puanla. Farklı TTL'nin gelecekteki sorgu saatleri burada simüle edilmez.
+            if d["reason"] != "minimum_cache_horizon_cost":
+                continue
+            eligible = [r for r in d["meta"]["candidates"] if r["samples"] >= query_cost["min_samples"]]
+            for factor in (0, .5, 1, 1.5):
+                def score(row):
+                    return row["cost_ms"] + (factor-1)*query_cost["query_cost_ms_seconds"]/row["ttl"]
+                chosen = min(eligible, key=score)
+                sensitivity.append(dict(seed=run.seed, scenario=run.case, sequence=d["sequence"],
+                                        dns_cost_ms_seconds=factor*query_cost["query_cost_ms_seconds"],
+                                        backend=chosen["backend"], ttl_s=chosen["ttl"], total_ms=score(chosen),
+                                        logged_ttl_s=d["ttl"], logged_backend=d["backend"]))
+    save_csv(output / "p6-dns-duyarlilik.csv", sensitivity)
+    return summary, sensitivity
 
 
 def analyze(root, output):
@@ -223,8 +307,8 @@ def analyze(root, output):
                 distribution = Counter(row["ttl"] for row in records if row["ttl"] is not None)
                 ttl.extend(dict(seed=run.seed, scenario=run.case, route=route, source=source, ttl_s=value, count=count)
                            for value, count in sorted(distribution.items()))
-        if run.case == "outage":
-            outages.extend(outage_rows(run, backend_ips))
+        if run.case in ("outage", "outage-late"):
+            outages.extend(dict(scenario=run.case, **row) for row in outage_rows(run, backend_ips))
     for (case, route), group in groups.items():
         per_case.append(dict(scenario=case, **metrics(group, route)))
     for route in plan["routes"]:
@@ -244,6 +328,15 @@ def analyze(root, output):
     return runs, overall, per_case, ttl, outages
 
 
+def policy_palette():
+    from matplotlib.colors import to_rgb
+
+    # Her politika rengi TTL çeşidine göre aynı oranda beyaza yaklaştırılır.
+    return {label: tuple(v + VARIANTS.get(route, (0,))[0] * (1-v)
+                         for v in to_rgb(BASE_COLORS[route[:2].upper()]))
+            for route, label in LABELS.items()}
+
+
 def plot(output, runs, overall, cases, ttl, outages):
     """Aynı ölçümleri beyaz zeminli PNG ve düzenlenebilir SVG olarak çiz."""
     import matplotlib
@@ -256,18 +349,10 @@ def plot(output, runs, overall, cases, ttl, outages):
     import seaborn as sns
 
     ink, muted, grid = "#243447", "#637285", "#dfe5ec"
-    base_colors = dict(P1="#4b6072", P2="#a75b16", P3="#187a70", P4="#6553a2", P5="#a2446f", P6="#25679f")
-    variants = {
-        FIXED: (.36, "o", "--"), LONG: (.53, "s", ":"), P4_RULE: (0, "^", "-"),
-        "p4.lab.test": (.16, "^", "-."), "p5.lab.test": (.30, "o", "--"),
-        "p5-rule.lab.test": (0, "P", "-"), "p6-fixed.lab.test": (.36, "s", "--"), P6: (0, "D", "-"),
-    }
     # Bir algoritmanın TTL çeşitleri aynı rengin tonlarını ve ayrı işaretleri kullanır.
-    palette, route_markers, line_styles = {}, {}, {}
+    palette, route_markers, line_styles = policy_palette(), {}, {}
     for route, label in LABELS.items():
-        tint, route_markers[label], line_styles[label] = variants.get(route, (0, "o", "-"))
-        rgb = colors.to_rgb(base_colors[route[:2].upper()])
-        palette[label] = tuple(channel + tint * (1 - channel) for channel in rgb)
+        _, route_markers[label], line_styles[label] = VARIANTS.get(route, (0, "o", "-"))
 
     sns.set_theme(style="whitegrid", font="DejaVu Sans", rc={
         "figure.facecolor": "white", "axes.facecolor": "white", "savefig.facecolor": "white",
@@ -300,12 +385,7 @@ def plot(output, runs, overall, cases, ttl, outages):
                        ncols=min(len(handles), 4), frameon=False)
         elif note:
             fig.suptitle(f"{title}\n{note}", fontsize=13)
-        fig.savefig(output / f"{filename}.png", dpi=300, bbox_inches="tight")
-        svg = output / f"{filename}.svg"
-        fig.savefig(svg, bbox_inches="tight")
-        # SVG yol komutlarındaki satır sonu boşluklarını temizle. Satır ayırıcıları korunur.
-        svg.write_bytes(b"\n".join(line.rstrip(b" \t") for line in svg.read_bytes().splitlines()) + b"\n")
-        plt.close(fig)
+        save_figure(output, filename, fig, bbox_inches="tight")
 
     def horizontal_points(ax, points, key, order, group="label"):
         # Düşey kaydırma tekrarlara ait aynı ölçüm değerlerinin görünür kalmasını sağlar.
@@ -365,44 +445,7 @@ def plot(output, runs, overall, cases, ttl, outages):
     bars(axes[1], ttl_times, "time", "B’den ilk başarılı HTTP yanıtı · medyan (sn)", first_b)
     finish(fig, "04-ttl-karsilastirma", "Sabit ve dinamik TTL · TTL karşılaştırma senaryosu", caption, seed_key)
 
-    outage_runs = [run for run in runs if run.case == "outage"]
-    outage_routes = (FIXED, P4_RULE, "p6-fixed.lab.test", P6)
-    fig, axes = plt.subplots(len(outage_runs), 1, figsize=(10.4, 7), sharex=True,
-                             squeeze=False, layout="constrained")
-    for ax, run in zip(axes.flat, outage_runs):
-        stop, restart = run.effect("stop"), run.effect("start")
-        down, up = run.health("DOWN"), run.health("UP")
-        ax.set_title(f"NetEm tohumu {run.seed}", loc="left")
-        ax.axvspan(0, restart - stop, color="#f1d9d4", alpha=.68, linewidth=0)
-        ax.plot([down - stop, up - stop], [0, 0], "|-", color="#80544e", linewidth=2.4, markersize=13)
-        for y, row in enumerate((next(item for item in outages
-                                      if item["seed"] == run.seed and item["route"] == route)
-                                 for route in outage_routes), start=1):
-            label = LABELS[row["route"]]
-            alternative = row["first_alternate_http_at_s"]
-            recovered = row["first_returned_to_a_at_s"]
-            # Eksik bir geçişe süre atamadan, gösterimde neden nokta olmadığını belirt.
-            if alternative is None:
-                ax.text(.99, y, "Alternatif gözlenmedi", transform=ax.get_yaxis_transform(),
-                        va="center", ha="right", color=muted, fontsize=8)
-            else:
-                ax.scatter(alternative - stop, y, marker="^", s=48, color=palette[label], zorder=4)
-            if recovered is not None:
-                ax.scatter(recovered - stop, y, marker="o", s=46, facecolors="white",
-                           edgecolors=palette[label], linewidths=1.4, zorder=4)
-        ax.set_yticks(range(5), ["DNS sağlığı", *[LABELS[route] for route in outage_routes]])
-        ax.set(ylim=(4.55, -.55), xlim=(0, 29))
-        ax.xaxis.set_major_formatter(tick)
-        ax.grid(False, axis="y")
-    axes[-1, 0].set_xlabel("A durduktan sonra geçen süre (sn)")
-    key = [
-        Line2D([], [], linewidth=7, color="#efd0c9", label="A kapalı"),
-        Line2D([], [], marker="|", color="#80544e", label="DNS sağlık durumu DOWN"),
-        Line2D([], [], marker="^", color=ink, linestyle="none", label="İlk başarılı alternatif HTTP"),
-        Line2D([], [], marker="o", color=ink, markerfacecolor="white", linestyle="none",
-               label="A’dan ilk başarılı dönüş yanıtı"),
-    ]
-    finish(fig, "05-ariza", "Arıza tespiti, alternatif bağlantı ve toparlanma", handles=key)
+    plot_outages(output, runs, outages)
 
     gray = [run for run in runs if run.case == "gray"]
     fig, axes = plt.subplots(len(gray), 1, figsize=(9.4, 6.2), sharex=True, sharey=True,
@@ -594,13 +637,266 @@ def plot(output, runs, overall, cases, ttl, outages):
            "Çubuklar üç tekrarın toplamı · işaretler ayrı NetEm tekrarları", seed_key)
 
 
+def save_figure(output, name, figure, *, bbox_inches=None):
+    from matplotlib import pyplot as plt
+
+    figure.savefig(output / f"{name}.png", dpi=300, facecolor="white", bbox_inches=bbox_inches)
+    svg = output / f"{name}.svg"
+    figure.savefig(svg, facecolor="white", metadata={"Date": None}, bbox_inches=bbox_inches)
+    # Matplotlib yol satırlarına eklenen sondaki boşluklar SVG görüntüsünü etkilemez.
+    svg.write_bytes(b"\n".join(line.rstrip(b" \t") for line in svg.read_bytes().splitlines()) + b"\n")
+    plt.close(figure)
+
+
+def plot_outages(output, runs, outages):
+    import matplotlib
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import FuncFormatter
+    import seaborn as sns
+
+    sns.set_theme(style="whitegrid")
+    palette = policy_palette()
+    muted, ink = "#64748b", "#1e293b"
+    tick = FuncFormatter(lambda value, _: f"{value:g}".replace(".", ","))
+    outage_runs = [run for run in runs if run.case in ("outage", "outage-late")]
+    if not outage_runs:
+        return
+    outage_routes = [r for r in ("p1.lab.test", "p2.lab.test", FIXED, P4_RULE, "p6-fixed.lab.test", P6)
+                     if r in outage_runs[0].requests]
+    fig, axes = plt.subplots(len(outage_runs), 1, figsize=(10.4, 2.7 * len(outage_runs)), sharex=True,
+                             squeeze=False, layout="constrained")
+    horizon = max(29, max((row[time] - row["stop_at_s"] for row in outages
+                          for time in ("first_alternate_http_at_s", "first_returned_to_a_at_s")
+                          if row[time] is not None), default=0) + 1)
+    for ax, run in zip(axes.flat, outage_runs):
+        stop, restart = run.effect("stop"), run.effect("start")
+        down, up = run.health("DOWN"), run.health("UP")
+        ax.set_title(f"{SCENARIOS[run.case]} · {run.seed}", loc="left")
+        ax.axvspan(0, restart - stop, color="#f1d9d4", alpha=.68, linewidth=0)
+        ax.plot([down - stop, up - stop], [0, 0], "|-", color="#80544e", linewidth=2.4, markersize=13)
+        for y, row in enumerate((next(item for item in outages
+                                      if item["seed"] == run.seed and item["scenario"] == run.case and item["route"] == route)
+                                 for route in outage_routes), start=1):
+            label = LABELS[row["route"]]
+            alternative = row["first_alternate_http_at_s"]
+            recovered = row["first_returned_to_a_at_s"]
+            # Eksik bir geçişe süre atamadan, gösterimde neden nokta olmadığını belirt.
+            if alternative is None:
+                ax.text(.99, y, "DOWN–UP arasında gözlenmedi", transform=ax.get_yaxis_transform(),
+                        va="center", ha="right", color=muted, fontsize=8)
+            else:
+                ax.scatter(alternative - stop, y, marker="^", s=48, color=palette[label], zorder=4)
+            if recovered is not None:
+                ax.scatter(recovered - stop, y, marker="o", s=46, facecolors="white",
+                           edgecolors=palette[label], linewidths=1.4, zorder=4)
+        ax.set_yticks(range(len(outage_routes) + 1), ["DNS sağlığı", *[LABELS[route] for route in outage_routes]])
+        ax.set(ylim=(len(outage_routes) + .55, -.55), xlim=(0, horizon))
+        ax.xaxis.set_major_formatter(tick)
+        ax.grid(False, axis="y")
+    axes[-1, 0].set_xlabel("A durduktan sonra geçen süre (sn)")
+    key = [
+        Line2D([], [], linewidth=7, color="#efd0c9", label="A kapalı"),
+        Line2D([], [], marker="|", color="#80544e", label="DNS sağlık durumu DOWN"),
+        Line2D([], [], marker="^", color=ink, linestyle="none", label="DOWN–UP aralığında ilk başarılı alternatif"),
+        Line2D([], [], marker="o", color=ink, markerfacecolor="white", linestyle="none",
+               label="A’dan ilk başarılı dönüş yanıtı"),
+    ]
+    fig.suptitle("Arıza tespiti, alternatif bağlantı ve toparlanma", fontweight="bold")
+    fig.legend(handles=key, loc="outside lower center", ncol=2)
+    save_figure(output, "05-ariza", fig)
+
+
+def followup_report(output, runs, cases, outages, forecasts, sensitivity):
+    """Gerçek takip kayıtlarından karşılaştırma, aşama ve tahmin grafikleri üret."""
+    import matplotlib
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+    import pandas as pd
+    import seaborn as sns
+
+    sns.set_theme(style="whitegrid")
+    phase_fields = {"tcp_connect_ms": "TCP bağlantısı", "http_ttfb_ms": "HTTP ilk bayt",
+                    "http_body_ms": "Gövde okuma", "http_ms": "Toplam HTTP"}
+    stages = []
+    for run in runs:
+        for route, rows in run.requests.items():
+            ok = [r for r in rows if not r["error"] and r.get("tcp_connect_ms") is not None]
+            if ok:
+                stages.append(dict(seed=run.seed, scenario=run.case, route=route, successful=len(ok),
+                                   **{field: median(r[field] for r in ok) for field in phase_fields}))
+    save_csv(output / "istemci-asamalari.csv", stages)
+    plot_outages(output, runs, outages)
+    compared = [P4_RULE, P6, "p6-fixed.lab.test"]
+    if not any(r["route"] in compared for r in cases):
+        compared = list(runs[0].requests)
+    data = pd.DataFrame([dict(r, scenario=SCENARIOS[r["scenario"]]) for r in cases if r["route"] in compared])
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.6), layout="constrained")
+    for ax, field, label in zip(axes, ("http_p95_ms", "failure_pct", "queries_per_100_requests"),
+                               ("Başarılı HTTP P95 (ms)", "Başarısız istek (%)", "100 istekte yetkili DNS")):
+        sns.barplot(data=data, y="scenario", x=field, hue="label", palette=policy_palette(),
+                    errorbar=None, ax=ax, legend=ax is axes[0])
+        ax.set(xlabel=label, ylabel="", xlim=(0, None))
+    save_figure(output, "takip-karsilastirma", fig)
+
+    if forecasts:
+        plot_prediction(output, sensitivity)
+
+    write_followup_report(output, runs, cases, outages, forecasts, sensitivity)
+
+
+def plot_prediction(output, sensitivity):
+    from matplotlib import pyplot as plt
+    import pandas as pd
+    import seaborn as sns
+
+    windows = pd.read_csv(output / "p6-pencereler.csv")
+    scored = windows[windows["complete"] & windows["signed_error_ms"].notna()].copy()
+    scored["Senaryo"] = scored["scenario"].map(SCENARIOS)
+    scored["Tohum"] = scored["seed"].astype(str)
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5), layout="constrained")
+    sns.scatterplot(data=scored, x="predicted_ms", y="observed_success_ms", hue="Senaryo",
+                    style="Tohum", ax=axes[0])
+    if not scored.empty:
+        hi = max(scored["predicted_ms"].max(), scored["observed_success_ms"].max())
+        axes[0].plot([0, hi], [0, hi], ":", color="grey")
+    else:
+        axes[0].text(.5, .5, "Puanlanabilir tam pencere yok", transform=axes[0].transAxes, ha="center")
+    axes[0].set(xlabel="Tahmin edilen TTFB (ms)", ylabel="Gerçekleşen başarılı probe TTFB (ms)", xlim=(0, None), ylim=(0, None))
+    scores = pd.DataFrame(sensitivity)
+    if not scores.empty:
+        counts = pd.crosstab(scores["dns_cost_ms_seconds"], scores["ttl_s"])
+        counts.plot.barh(stacked=True, ax=axes[1])
+        axes[1].legend(title="TTL (sn)", loc="upper center", ncol=4, bbox_to_anchor=(.5, -.14))
+        axes[1].set_yticks(range(len(counts)), [f"{value:g}" for value in counts.index])
+    else:
+        axes[1].text(.5, .5, "Puanlanmış aday yok", transform=axes[1].transAxes, ha="center")
+    axes[1].set(xlabel="Aynı aday listesinde karar sayısı", ylabel="DNS maliyet katsayısı (ms·sn)")
+    save_figure(output, "takip-p6-tahmin-ve-duyarlilik", fig)
+
+
+def write_followup_report(output, runs, cases, outages, forecasts, sensitivity):
+    def fmt(value):
+        return "—" if value is None else f"{value:.2f}".replace(".", ",")
+
+    requests = [r for run in runs for rows in run.requests.values() for r in rows]
+    failures = sum(r["error"] is not None for r in requests)
+    decisions = sum(len(rows) for run in runs for rows in run.decisions.values())
+    lines = ["# NetPulse-DNS hedefli doğrulama", "",
+             f"{len(runs)} koşuda {len(requests)} istemci isteği, {decisions} yetkili karar ve {failures} başarısız istek kaydedildi.",
+             "İstemci HTTP süresi yeni TCP bağlantısı ve gövde okumasını içeriyor.",
+             "İlk bayt süresi TCP bağlantısı kurulduktan sonra başlar. Gövde süresi HTTP başlıklarından sonra başlar.",
+             "Başarısız istekler gecikme özetleri dışında yer alır.", "",
+             "## P4 kural TTL ve P6", "",
+             "| Senaryo | P4 / P6 P95 (ms) | P4 / P6 hata | P4 / P6 yetkili sorgu |",
+             "| --- | ---: | ---: | ---: |"]
+    index = {(r["scenario"], r["route"]): r for r in cases}
+    for case in dict.fromkeys(run.case for run in runs):
+        if (case, P4_RULE) not in index or (case, P6) not in index:
+            continue
+        a, b = (index[case, route] for route in (P4_RULE, P6))
+        lines.append(f'| {SCENARIOS[case]} | {fmt(a["http_p95_ms"])} / {fmt(b["http_p95_ms"])} | '
+                     f'{a["failures"]} / {b["failures"]} | {a["authoritative_queries"]} / {b["authoritative_queries"]} |')
+    lines += ["", "## Kararlı ve yakın senaryoda istemci ölçüm aşamaları", "",
+              "Her koşuda P4 TTFB sabit ve P5 kural rotalarının A'ya yaptığı en uzun başarılı istek gösteriliyor. "
+              "Sayılar eski istemci kayıtlarını geriye dönük olarak aşamalara ayırmaz.", "",
+              "| Senaryo | Tohum | Politika ve istek | TCP / ilk bayt / gövde / toplam HTTP (ms) |",
+              "| --- | ---: | --- | ---: |"]
+    for run in runs:
+        if run.case not in ("stable", "near"):
+            continue
+        candidates = [(route, r) for route in (FIXED, "p5-rule.lab.test") for r in run.requests.get(route, ())
+                      if r["backend"] == "A" and r["error"] is None and r.get("tcp_connect_ms") is not None]
+        if candidates:
+            route, request = max(candidates, key=lambda item: item[1]["http_ms"])
+            values = " / ".join(fmt(request[k]) for k in ("tcp_connect_ms", "http_ttfb_ms", "http_body_ms", "http_ms"))
+            lines.append(f'| {SCENARIOS[run.case]} | {run.seed} | {LABELS[route]} · {request["index"]} | {values} |')
+    lines += ["", "## Arıza fazları", "",
+              "Kalan TTL, arıza öncesindeki son yetkili karardan hesaplanan yaklaşık süredir.", "",
+              "| Faz | Tohum | A durdu / DOWN oldu (istemci başlangıcından sn) | P6'nın adresi / kalan TTL (sn) | P1 / P2 / P6 HTTP hata |",
+              "| --- | ---: | ---: | ---: | ---: |"]
+    p6_outages = {(r["seed"], r["scenario"]): r for r in outages if r["route"] == P6}
+    for run in runs:
+        if run.case in ("outage", "outage-late"):
+            failures = [str(sum(r["error"] is not None for r in run.requests[name])) if name in run.requests else "—"
+                        for name in ("p1.lab.test", "p2.lab.test", P6)]
+            phase = p6_outages.get((run.seed, run.case), {})
+            lines.append(f"| {SCENARIOS[run.case]} | {run.seed} | "
+                         f'{fmt(run.effect("stop"))} / {fmt(run.health("DOWN"))} | '
+                         f'{phase.get("authority_backend_before_stop") or "—"} / '
+                         f'{fmt(phase.get("authority_ttl_remaining_at_stop_s"))} | '
+                     f"{' / '.join(failures)} |")
+    lines += ["", "## Tahmin doğruluğu", "",
+              "Tahmin karar anındaki Kalman TTFB düzeyidir. Sapma, gerçekleşen eksi tahmindir. "
+              "Tam pencere hem probe hem istemci kayıt sınırı içinde biter. "
+              "Hata ölçütleri başarılı probe'lara koşulludur. Tüm probe'lar başarısızsa gecikme hatası hesaplanmaz.", "",
+              "| Senaryo | Tam / eksik | Tam pencerelerde erişilemeyen probe | MAE / sapma (ms) | Hatasız pencere MAE / sapma (ms) |",
+              "| --- | ---: | ---: | ---: | ---: |"]
+    for row in forecasts:
+        case = SCENARIOS.get(row["scenario"], "Tümü")
+        lines.append(f'| {case} | {row["complete"]} / {row["censored"]} | '
+                     f'{row["unavailable_probes"]}/{row["completed_probes"]} | '
+                     f'{fmt(row["mae_ms"])} / {fmt(row["bias_ms"])} | '
+                     f'{fmt(row["healthy_mae_ms"])} / {fmt(row["healthy_bias_ms"])} |')
+    step_windows = [row for run in runs if run.case == "step" for row in predictive_windows(run)
+                    if row["signed_error_ms"] is not None]
+    if step_windows:
+        first = {r["seed"]: min(v["decision_at_s"] for v in step_windows if v["seed"] == r["seed"])
+                 for r in step_windows}
+        initial = [r["absolute_error_ms"] for r in step_windows if r["decision_at_s"] == first[r["seed"]]]
+        later = [r["absolute_error_ms"] for r in step_windows if r["decision_at_s"] > first[r["seed"]]]
+        if later:
+            lines += ["", f"Kalıcı gecikme artışında ilk puanlanabilir pencerelerin MAE'si {fmt(mean(initial))} ms "
+                      f"({len(initial)} pencere), sonraki pencerelerin MAE'si {fmt(mean(later))} ms "
+                      f"({len(later)} pencere). Bu ayrım değişim anını içeren ufkun etkisini gösterir."]
+    lines += ["", "## DNS maliyeti duyarlılığı", "",
+              "Aşağıdaki sayılar aynı kaydedilmiş aday listelerinin yeniden puanlanmasından gelir. "
+              "Başka TTL'lerin oluşturacağı yeni sorgu zamanları ve HTTP sonuçları ölçülmüş değildir.", "",
+              "| DNS maliyeti (ms·sn) | 5 sn | 10 sn | 15 sn | 30 sn | Kaydedilen karardan farklı sunucu |",
+              "| ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for cost in sorted({r["dns_cost_ms_seconds"] for r in sensitivity}):
+        rows = [r for r in sensitivity if r["dns_cost_ms_seconds"] == cost]
+        counts = Counter(r["ttl_s"] for r in rows)
+        changes = sum(r["backend"] != r["logged_backend"] for r in rows)
+        lines.append(f"| {cost:g} | {counts[5]} | {counts[10]} | {counts[15]} | {counts[30]} | {changes} |")
+    lines += ["", "## Yorum ve sınırlamalar", "",
+              "Tam pencerelerde hata ve erişilemezlik izleme ayrı tutulmalı. Aynı kayıtlarla ağırlık ayarlamak "
+              "ve faydasını ölçmek genellenebilirlik sağlamaz. Önce bağımsız müdahale dizilerinde sabit "
+              "politika referans alınmalı. Bir kez yayımlanan TTL mevcut cache kaydından geri alınamaz.", "",
+              "Tohumlar dalgalanma profilini etkiler. Eşzamanlı rotalar aynı laboratuvar yükünü paylaşır. "
+              "Sonuçlar bu koşuların betimsel karşılaştırmasıdır.", "",
+              "[Arıza grafiği](05-ariza.svg) · [Politika karşılaştırması](takip-karsilastirma.svg) · "
+              "[İstemci aşamaları](istemci-asamalari.csv)"]
+    if forecasts:
+        lines.append("[P6 tahmini ve DNS maliyeti](takip-p6-tahmin-ve-duyarlilik.svg) · "
+                     "[TTL pencereleri](p6-pencereler.csv)")
+    (output / "RAPOR.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("experiment", type=Path, help="Seed klasörlerini içeren deney dizini")
+    parser.add_argument("--outage-only", action="store_true", help="Yalnız arıza tablosunu ve grafiğini güncelle")
     args = parser.parse_args()
     output = args.experiment / "analysis"
     output.mkdir(exist_ok=True)
-    plot(output, *analyze(args.experiment, output))
+    config = yaml.safe_load((args.experiment / "lab.yaml").read_text(encoding="utf-8"))
+    if args.outage_only:
+        _, runs = load_runs(args.experiment)
+        ips = {b["id"]: b["address"] for b in config["backends"]}
+        rows = [dict(scenario=run.case, **row) for run in runs if run.case in ("outage", "outage-late")
+                for row in outage_rows(run, ips)]
+        save_csv(output / "ariza-zamanlari.csv", rows)
+        plot_outages(output, runs, rows)
+    else:
+        runs, overall, cases, ttl, outages = analyze(args.experiment, output)
+        forecasts, sensitivity = predictive_tables(output, runs, config["p6"])
+        plan = json.loads((args.experiment / "plan.json").read_text(encoding="utf-8"))
+        if plan.get("profile") == "followup":
+            followup_report(output, runs, cases, outages, forecasts, sensitivity)
+        else:
+            plot(output, runs, overall, cases, ttl, outages)
     print(output.resolve())
 
 

@@ -1,0 +1,112 @@
+{
+  "routes": [
+    "p1.lab.test",
+    "p2.lab.test",
+    "p4-fixed.lab.test",
+    "p4-rule.lab.test",
+    "p5-rule.lab.test",
+    "p6-fixed.lab.test",
+    "p6.lab.test"
+  ],
+  "scenarios": {
+    "stable": [
+      94,
+      [
+        10,
+        55,
+        100
+      ],
+      []
+    ],
+    "near": [
+      94,
+      [
+        35,
+        38,
+        80
+      ],
+      []
+    ],
+    "jitter": [
+      94,
+      [
+        25,
+        30,
+        90
+      ],
+      [
+        [
+          4,
+          "netem",
+          "app-a",
+          25,
+          15
+        ]
+      ]
+    ],
+    "step": [
+      94,
+      [
+        10,
+        55,
+        100
+      ],
+      [
+        [
+          12,
+          "netem",
+          "app-a",
+          130
+        ]
+      ]
+    ],
+    "outage": [
+      94,
+      [
+        10,
+        55,
+        100
+      ],
+      [
+        [
+          7,
+          "stop",
+          "app-a"
+        ],
+        [
+          20,
+          "start",
+          "app-a"
+        ]
+      ]
+    ],
+    "outage-late": [
+      94,
+      [
+        10,
+        55,
+        100
+      ],
+      [
+        [
+          53,
+          "stop",
+          "app-a"
+        ],
+        [
+          66,
+          "start",
+          "app-a"
+        ]
+      ]
+    ]
+  },
+  "profile": "followup",
+  "seeds": [
+    104729,
+    130363,
+    155921
+  ],
+  "interval_s": 1.25,
+  "http_timeout_s": 1.0
+}
