@@ -1,0 +1,4 @@
+{"event": "scenario", "name": "gray", "initial_delays_ms": {"app-a": 10, "app-b": 55, "app-c": 100}, "routes": ["p1.lab.test", "p2.lab.test", "p3.lab.test", "p4.lab.test", "p5.lab.test", "p6.lab.test", "p4-fixed.lab.test", "p4-rule.lab.test", "p5-rule.lab.test", "p6-fixed.lab.test"], "seed": 155921, "interval_s": 1.25, "http_timeout_s": 1.0, "unix_time": 1797355724.8667088}
+{"event": "client_started", "unix_time": 1797355740.1538715}
+{"event": "http", "service": "app-a", "values": [200], "planned_s": 6, "started_s": 6.000223499999265, "unix_time": 1797355746.1538012}
+{"event": "action_completed", "action": "http", "service": "app-a", "effect_unix_time": 1797355746.572528, "unix_time": 1797355746.572532}

@@ -1,0 +1,3 @@
+# İlk arşivin özgün CRLF kayıtları SHA-256 özetleriyle birebir saklanır.
+/results/experiment-20261215-171144-0904c0/plan.json -text whitespace=cr-at-eol
+/results/experiment-20261215-171144-0904c0/seed-*/*.jsonl -text whitespace=cr-at-eol

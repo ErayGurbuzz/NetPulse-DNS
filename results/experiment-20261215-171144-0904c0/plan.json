@@ -1,0 +1,160 @@
+{
+  "routes": [
+    "p1.lab.test",
+    "p2.lab.test",
+    "p3.lab.test",
+    "p4.lab.test",
+    "p5.lab.test",
+    "p6.lab.test",
+    "p4-fixed.lab.test",
+    "p4-rule.lab.test",
+    "p5-rule.lab.test",
+    "p6-fixed.lab.test"
+  ],
+  "scenarios": {
+    "stable": [
+      12,
+      [
+        10,
+        55,
+        100
+      ],
+      []
+    ],
+    "jitter": [
+      34,
+      [
+        25,
+        30,
+        90
+      ],
+      [
+        [
+          4,
+          "netem",
+          "app-a",
+          25,
+          15
+        ]
+      ]
+    ],
+    "near": [
+      12,
+      [
+        35,
+        38,
+        80
+      ],
+      []
+    ],
+    "gradual": [
+      26,
+      [
+        10,
+        55,
+        100
+      ],
+      [
+        [
+          5,
+          "netem",
+          "app-a",
+          30
+        ],
+        [
+          9,
+          "netem",
+          "app-a",
+          60
+        ],
+        [
+          13,
+          "netem",
+          "app-a",
+          90
+        ],
+        [
+          17,
+          "netem",
+          "app-a",
+          120
+        ]
+      ]
+    ],
+    "step": [
+      26,
+      [
+        10,
+        55,
+        100
+      ],
+      [
+        [
+          6,
+          "netem",
+          "app-a",
+          130
+        ]
+      ]
+    ],
+    "outage": [
+      28,
+      [
+        10,
+        55,
+        100
+      ],
+      [
+        [
+          5,
+          "stop",
+          "app-a"
+        ],
+        [
+          16,
+          "start",
+          "app-a"
+        ]
+      ]
+    ],
+    "gray": [
+      26,
+      [
+        10,
+        55,
+        100
+      ],
+      [
+        [
+          6,
+          "http",
+          "app-a",
+          200
+        ]
+      ]
+    ],
+    "ttl": [
+      36,
+      [
+        10,
+        55,
+        100
+      ],
+      [
+        [
+          6,
+          "netem",
+          "app-a",
+          130
+        ]
+      ]
+    ]
+  },
+  "seeds": [
+    104729,
+    130363,
+    155921
+  ],
+  "interval_s": 1.25,
+  "http_timeout_s": 1.0
+}

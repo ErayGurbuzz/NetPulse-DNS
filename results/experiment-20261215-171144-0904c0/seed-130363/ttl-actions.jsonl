@@ -1,0 +1,4 @@
+{"event": "scenario", "name": "ttl", "initial_delays_ms": {"app-a": 10, "app-b": 55, "app-c": 100}, "routes": ["p1.lab.test", "p2.lab.test", "p3.lab.test", "p4.lab.test", "p5.lab.test", "p6.lab.test", "p4-fixed.lab.test", "p4-rule.lab.test", "p5-rule.lab.test", "p6-fixed.lab.test", "p4-ttl30.lab.test"], "seed": 130363, "interval_s": 1.25, "http_timeout_s": 1.0, "unix_time": 1797355391.6470017}
+{"event": "client_started", "unix_time": 1797355406.7840223}
+{"event": "netem", "service": "app-a", "values": [130], "planned_s": 6, "started_s": 6.000567199997022, "unix_time": 1797355412.7842934}
+{"event": "action_completed", "action": "netem", "service": "app-a", "effect_unix_time": 1797355413.1373625, "unix_time": 1797355413.1373677}

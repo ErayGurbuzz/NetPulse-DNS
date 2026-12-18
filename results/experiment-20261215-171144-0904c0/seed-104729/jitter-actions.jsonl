@@ -1,0 +1,4 @@
+{"event": "scenario", "name": "jitter", "initial_delays_ms": {"app-a": 25, "app-b": 30, "app-c": 90}, "routes": ["p1.lab.test", "p2.lab.test", "p3.lab.test", "p4.lab.test", "p5.lab.test", "p6.lab.test", "p4-fixed.lab.test", "p4-rule.lab.test", "p5-rule.lab.test", "p6-fixed.lab.test"], "seed": 104729, "interval_s": 1.25, "http_timeout_s": 1.0, "unix_time": 1797354741.5962954}
+{"event": "client_started", "unix_time": 1797354756.7756572}
+{"event": "netem", "service": "app-a", "values": [25, 15], "planned_s": 4, "started_s": 4.000364100000297, "unix_time": 1797354760.775744}
+{"event": "action_completed", "action": "netem", "service": "app-a", "effect_unix_time": 1797354761.076427, "unix_time": 1797354761.0764308}

@@ -1,9 +1,8 @@
-"""Seed'li NetPulse-DNS kayıtlarından teslim tablolarını ve grafikleri üret."""
+"""NetPulse-DNS kayıtlarından teslim tablolarını ve grafikleri üret."""
 import argparse
 from collections import Counter, defaultdict
 import csv
 from dataclasses import dataclass
-from datetime import datetime
 from itertools import pairwise
 import json
 from math import ceil
@@ -22,6 +21,7 @@ LONG = "p4-ttl30.lab.test"
 LABELS = {
     "p1.lab.test": "P1", "p2.lab.test": "P2", "p3.lab.test": "P3 · TCP",
     "p4.lab.test": "P4 · TCP", "p5.lab.test": "P5 · 5 sn", P6: "P6 · ortak",
+    "app.lab.test": "Varsayılan rota", "p3-cache.lab.test": "P3 · 15 sn", "p3-ttfb.lab.test": "P3 · TTFB",
     FIXED: "P4 · 5 sn", LONG: "P4 · 30 sn", P4_RULE: "P4 · kural",
     "p5-rule.lab.test": "P5 · kural", V1_FIXED: "P6 · 5 sn",
     V0: "P6-v0 · ortak", V0_FIXED: "P6-v0 · 5 sn",
@@ -46,7 +46,7 @@ def read_jsonl(path):
 
 @dataclass
 class Run:
-    seed: int
+    seed: int | None
     case: str
     origin: float
     unix_origin: float
@@ -73,13 +73,20 @@ def load_runs(root):
     plan = json.loads((root / "plan.json").read_text(encoding="utf-8"))
     runs = []
     run_ids = set()
-    for seed in plan["seeds"]:
+    for seed in plan.get("seeds") or [None]:
+        prefix = root if seed is None else root / f"seed-{seed}"
         for case, (duration, _, _) in plan["scenarios"].items():
-            prefix = root / f"seed-{seed}"
-            ready, *requests = read_jsonl(prefix / f"{case}-client.jsonl")
+            paths = [prefix / f"{case}-{kind}.jsonl" for kind in ("client", "authority", "actions")]
+            # Tamamen eksik bir koşuyu atla. Yarım kayıt kümesini geçerli koşu sayma.
+            missing = [path for path in paths if not path.is_file()]
+            if len(missing) == len(paths):
+                continue
+            if missing:
+                raise FileNotFoundError(f"Eksik koşu kaydı: {missing[0]}")
+            ready, *requests = read_jsonl(paths[0])
             assert ready["event"] == "client_ready"
-            events = read_jsonl(prefix / f"{case}-authority.jsonl")
-            actions = read_jsonl(prefix / f"{case}-actions.jsonl")
+            events = read_jsonl(paths[1])
+            actions = read_jsonl(paths[2])
             run_id = events[0]["run_id"]
             assert run_id not in run_ids and all(row["run_id"] == run_id for row in events)
             run_ids.add(run_id)
@@ -99,6 +106,8 @@ def load_runs(root):
             assert actions[0]["seed"] == seed
             assert set(decisions) <= expected_names
             runs.append(Run(seed, case, ready["time"], ready["unix_time"], by_name, decisions, events, actions))
+    if not runs:
+        raise ValueError("Arşivde analiz edilecek koşu bulunamadı")
     return plan, runs
 
 
@@ -319,15 +328,21 @@ def analyze(root, output):
         per_case.append(dict(scenario=case, **metrics(group, route)))
     main_runs = [run for run in runs if run.case not in plan.get("route_overrides", {})]
     for route in plan["routes"]:
-        overall.append(metrics(main_runs, route))
+        comparable = [run for run in main_runs if route in run.requests]
+        if comparable:
+            overall.append(metrics(comparable, route))
     rules = {(r["seed"], r["scenario"]): r for r in per_run if r["route"] == P4_RULE}
     for joint in (r for r in per_run if r["route"] == P6):
         rule = rules.get((joint["seed"], joint["scenario"]))
         if rule is None:
             continue
+        def difference(field):
+            a, b = joint[field], rule[field]
+            return None if a is None or b is None else a-b
+
         paired.append(dict(seed=joint["seed"], scenario=joint["scenario"],
-                           p6_minus_p4_mean_ms=joint["http_mean_ms"]-rule["http_mean_ms"],
-                           p6_minus_p4_p95_ms=joint["http_p95_ms"]-rule["http_p95_ms"],
+                           p6_minus_p4_mean_ms=difference("http_mean_ms"),
+                           p6_minus_p4_p95_ms=difference("http_p95_ms"),
                            p6_minus_p4_failure_pp=joint["failure_pct"]-rule["failure_pct"],
                            p6_minus_p4_authoritative_queries=joint["authoritative_queries"]-rule["authoritative_queries"]))
     for name, rows in (("kosular", per_run), ("senaryolar", per_case), ("genel", overall),
@@ -358,8 +373,11 @@ def final_analysis(output, runs, cases, outages):
     by_run = {(r.seed, r.case): r for r in runs}
     for run in runs:
         if run.case == "stable-solo":
+            shared_run = by_run.get((run.seed, "stable"))
+            if shared_run is None or V1_FIXED not in shared_run.requests:
+                continue
             one = run.requests[V1_FIXED]
-            shared = by_run[run.seed, "stable"].requests[V1_FIXED][:len(one)]
+            shared = shared_run.requests[V1_FIXED][:len(one)]
 
             def p95(rows, field):
                 values = [r[field] for r in rows if not r["error"] and r[field] is not None]
@@ -396,8 +414,8 @@ def final_analysis(output, runs, cases, outages):
     fig, axes = plt.subplots(2, 3, figsize=(13, 7), layout="constrained")
     points = []
     x, y = "queries_per_100_requests", "combined_ms"
-    xmax = max(row[x] for rows in by_case.values() for row in rows)
-    ymax = max(row[y] for rows in by_case.values() for row in rows)
+    xmax = max((row[x] for rows in by_case.values() for row in rows), default=1) or 1
+    ymax = max((row[y] for rows in by_case.values() for row in rows), default=1) or 1
     for ax, (case, rows) in zip(axes.flat, by_case.items()):
         for row in rows:
             # Etkin sınır hem birleşik maliyeti hem sorgu yükünü en aza indirir.
@@ -408,13 +426,17 @@ def final_analysis(output, runs, cases, outages):
                         s=78, ax=ax, legend=ax is axes.flat[0])
         ax.set(title=names[case], xlabel="100 istekte yetkili DNS", ylabel="Birleşik istemci maliyeti (ms)",
                xlim=(0, 1.12*xmax), ylim=(0, 1.12*ymax))
-    handles, labels = axes.flat[0].get_legend_handles_labels()
-    axes.flat[0].get_legend().remove()
-    legend = [(h, {"True": "Pareto sınırında", "False": "Baskılanan"}.get(k, k))
-              for h, k in zip(handles, labels) if k not in ("label", "pareto")]
-    fig.legend(*zip(*legend),
-               loc="outside lower center", ncol=6, fontsize=8, frameon=False)
-    save_figure(output, "nihai-pareto", fig)
+    for ax in axes.flat[len(by_case):]:
+        ax.set_visible(False)
+    if by_case:
+        handles, labels = axes.flat[0].get_legend_handles_labels()
+        axes.flat[0].get_legend().remove()
+        legend = [(h, {"True": "Pareto sınırında", "False": "Baskılanan"}.get(k, k))
+                  for h, k in zip(handles, labels) if k not in ("label", "pareto")]
+        fig.legend(*zip(*legend), loc="outside lower center", ncol=6, fontsize=8, frameon=False)
+        save_figure(output, "nihai-pareto", fig)
+    else:
+        plt.close(fig)
     save_csv(output / "nihai-pareto.csv", points)
     plot_outages(output, runs, outages, label_map=final_labels)
 
@@ -452,11 +474,12 @@ def final_analysis(output, runs, cases, outages):
         lines.append(f'| {row["seed"]} | {fmt(row["shared_p95_ms"])} / {fmt(row["solo_p95_ms"])} | '
                      f'{fmt(row["shared_dns_p95_ms"])} / {fmt(row["solo_dns_p95_ms"])} | '
                      f'{row["shared_errors"]} / {row["solo_errors"]} |')
-    lines += ["", "[Eşleşmiş farklar](nihai-eslesmis-farklar.csv) · [TTL dağılımı](ttl-dagilimi.csv) · "
-              "[Pareto grafiği](nihai-pareto.svg) · [Arıza grafiği](05-ariza.svg) · [Arıza zamanları](ariza-zamanlari.csv)"]
+    lines += ["", output_links(output, ("Eşleşmiş farklar", "nihai-eslesmis-farklar.csv"),
+                              ("TTL dağılımı", "ttl-dagilimi.csv"), ("Pareto grafiği", "nihai-pareto.svg"),
+                              ("Arıza grafiği", "05-ariza.svg"), ("Arıza zamanları", "ariza-zamanlari.csv"))]
     if (output.parent / "diagnosis" / "RAPOR.md").is_file():
         lines.append("[P6-v2 çevrimdışı teşhisi](../diagnosis/RAPOR.md)")
-    (output / "RAPOR.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_generated_summary(output, lines)
 
 
 def policy_palette():
@@ -464,7 +487,7 @@ def policy_palette():
 
     # Her politika rengi TTL çeşidine göre aynı oranda beyaza yaklaştırılır.
     return {**{label: tuple(v + VARIANTS.get(route, (0,))[0] * (1-v)
-                            for v in to_rgb(BASE_COLORS[route[:2].upper()]))
+                            for v in to_rgb(BASE_COLORS.get(route[:2].upper(), "#64748b")))
                for route, label in LABELS.items()},
             LABELS[V0]: "#28685c", LABELS[V0_FIXED]: "#6d958c"}
 
@@ -501,7 +524,8 @@ def plot(output, runs, overall, cases, ttl, outages):
     seed_markers = {str(seed): ("o", "s", "^", "P", "X")[i % 5] for i, seed in enumerate(seeds)}
     offsets = {str(seed): (i - (len(seeds) - 1) / 2) * .20 for i, seed in enumerate(seeds)}
     seed_key = [
-        Line2D([], [], marker=marker, linestyle="none", color=ink, markerfacecolor="white", label=seed)
+        Line2D([], [], marker=marker, linestyle="none", color=ink, markerfacecolor="white",
+               label="Tohumsuz" if seed == "None" else seed)
         for seed, marker in seed_markers.items()
     ]
     caption = "İşaretler tek tek NetEm tekrarlarını gösterir"
@@ -522,12 +546,16 @@ def plot(output, runs, overall, cases, ttl, outages):
     def horizontal_points(ax, points, key, order, group="label"):
         # Düşey kaydırma tekrarlara ait aynı ölçüm değerlerinin görünür kalmasını sağlar.
         positions = {label: i for i, label in enumerate(order)}
-        data = [{**row, "position": positions[row[group]] + offsets[row["seed"]]} for row in points]
-        sns.scatterplot(data=pd.DataFrame(data), x=key, y="position", style="seed",
-                        markers=seed_markers, color="white", edgecolor=ink, linewidth=.8,
-                        s=27, legend=False, zorder=4, clip_on=False, ax=ax)
+        data = [{**row, "position": positions[row[group]] + offsets[row["seed"]]} for row in points
+                if row[group] in positions and row[key] is not None]
+        if data:
+            sns.scatterplot(data=pd.DataFrame(data), x=key, y="position", style="seed",
+                            markers=seed_markers, color="white", edgecolor=ink, linewidth=.8,
+                            s=27, legend=False, zorder=4, clip_on=False, ax=ax)
 
     def bars(ax, rows, key, x_label, points, limit=None):
+        rows = [row for row in rows if row[key] is not None]
+        points = [row for row in points if row[key] is not None]
         order = [row["label"] for row in rows]
         sns.barplot(data=pd.DataFrame(rows), y="label", x=key, hue="label", order=order,
                     palette=palette, saturation=1, legend=False, errorbar=None, width=.68, ax=ax)
@@ -542,208 +570,236 @@ def plot(output, runs, overall, cases, ttl, outages):
 
     by_case = {(row["scenario"], row["route"]): row for row in cases}
     # Özet çubuklar mevcut hesaplardan gelir. İşaretler aynı hesabın tohum başına sonucudur.
-    repeats = [dict(seed=str(seed), **metrics([r for r in runs if r.seed == seed], route))
-               for seed in seeds for route in routes]
-    fig, axes = plt.subplots(1, 2, figsize=(11.2, 5), sharex=True, layout="constrained")
-    delay_limit = max(r["http_p95_ms"] for r in (*overall, *repeats)) * 1.23
-    bars(axes[0], overall, "http_mean_ms", "Ortalama HTTP gecikmesi (ms)", repeats, delay_limit)
-    bars(axes[1], overall, "http_p95_ms", "P95 HTTP gecikmesi (ms)", repeats, delay_limit)
-    finish(fig, "01-gecikme", f"Başarılı HTTP isteklerinin gecikmesi · {len(runs)} koşu", caption, seed_key)
+    groups = {(seed, route): [r for r in runs if r.seed == seed and route in r.requests]
+              for seed in seeds for route in routes}
+    repeats = [dict(seed=str(seed), **metrics(group, route)) for (seed, route), group in groups.items() if group]
+    delay_limit = max((r["http_p95_ms"] for r in (*overall, *repeats) if r["http_p95_ms"] is not None), default=0) * 1.23
+    if any(r["http_p95_ms"] is not None for r in overall):
+        fig, axes = plt.subplots(1, 2, figsize=(11.2, 5), sharex=True, layout="constrained")
+        bars(axes[0], overall, "http_mean_ms", "Ortalama HTTP gecikmesi (ms)", repeats, delay_limit)
+        bars(axes[1], overall, "http_p95_ms", "P95 HTTP gecikmesi (ms)", repeats, delay_limit)
+        finish(fig, "01-gecikme", f"Başarılı HTTP isteklerinin gecikmesi · {len(runs)} koşu", caption, seed_key)
 
     for filename, title, key, x_label in (
         ("02-basarisizlik", "Başarısız HTTP istekleri", "failure_pct", "Başarısız istek oranı (%)"),
         ("03-dns-yuku", "Yetkili DNS sorgu yükü", "queries_per_100_requests", "100 istemci isteği başına yetkili sorgu"),
     ):
+        if not overall:
+            break
         fig, ax = plt.subplots(figsize=(7.8, 5), layout="constrained")
         bars(ax, overall, key, x_label, repeats)
         finish(fig, filename, title, caption, seed_key)
 
-    ttl_routes = (FIXED, LONG, P4_RULE, "p5-rule.lab.test", "p6-fixed.lab.test", P6)
-    ttl_runs = [run for run in runs if run.case == "ttl"]
-    ttl_repeats = [dict(seed=str(run.seed), **metrics([run], route)) for run in ttl_runs for route in ttl_routes]
-    # İstek başlangıcı yerine B'den başarılı HTTP yanıtının tamamlandığı an kullanılır.
-    first_b = [
-        dict(seed=str(run.seed), label=LABELS[route],
-             time=next(row["http_finished_at"] - run.origin for row in run.requests[route]
-                       if row["backend"] == "B" and row["error"] is None))
-        for run in ttl_runs for route in ttl_routes
-    ]
-    ttl_times = [dict(label=LABELS[route],
-                      time=median(row["time"] for row in first_b if row["label"] == LABELS[route]))
-                 for route in ttl_routes]
-    fig, axes = plt.subplots(1, 2, figsize=(11.2, 4), layout="constrained")
-    bars(axes[0], [by_case["ttl", route] for route in ttl_routes],
-         "http_p95_ms", "P95 HTTP gecikmesi (ms)", ttl_repeats)
-    bars(axes[1], ttl_times, "time", "B’den ilk başarılı HTTP yanıtı · medyan (sn)", first_b)
-    finish(fig, "04-ttl-karsilastirma", "Sabit ve dinamik TTL · TTL karşılaştırma senaryosu", caption, seed_key)
+    ttl_routes = [route for route in (FIXED, LONG, P4_RULE, "p5-rule.lab.test", V1_FIXED, P6)
+                  if ("ttl", route) in by_case and by_case["ttl", route]["http_p95_ms"] is not None]
+    if ttl_routes:
+        ttl_runs = [run for run in runs if run.case == "ttl"]
+        ttl_repeats = [dict(seed=str(run.seed), **metrics([run], route)) for run in ttl_runs
+                       for route in ttl_routes if route in run.requests]
+        # İlk başarılı B yanıtı gözlenmeyen rota için süre üretilmez.
+        first_b = []
+        for run in ttl_runs:
+            for route in ttl_routes:
+                first = next((row for row in run.requests.get(route, ())
+                              if row["backend"] == "B" and row["error"] is None), None)
+                if first is not None:
+                    first_b.append(dict(seed=str(run.seed), label=LABELS[route],
+                                        time=first["http_finished_at"] - run.origin))
+        observed = {row["label"] for row in first_b}
+        ttl_times = [dict(label=LABELS[route],
+                          time=median(row["time"] for row in first_b if row["label"] == LABELS[route]))
+                     for route in ttl_routes if LABELS[route] in observed]
+        fig, axes = plt.subplots(1, 2 if first_b else 1, figsize=(11.2, 4), squeeze=False, layout="constrained")
+        bars(axes[0, 0], [by_case["ttl", route] for route in ttl_routes],
+             "http_p95_ms", "P95 HTTP gecikmesi (ms)", ttl_repeats)
+        if first_b:
+            bars(axes[0, 1], ttl_times, "time", "B’den ilk başarılı HTTP yanıtı · medyan (sn)", first_b)
+        finish(fig, "04-ttl-karsilastirma", "Sabit ve dinamik TTL · TTL karşılaştırma senaryosu", caption, seed_key)
 
     plot_outages(output, runs, outages)
 
     gray = [run for run in runs if run.case == "gray"]
-    fig, axes = plt.subplots(len(gray), 1, figsize=(9.4, 6.2), sharex=True, sharey=True,
-                             squeeze=False, layout="constrained")
-    for ax, run in zip(axes.flat, gray):
-        rows = [row for row in run.events if row["event_type"] == "probe_sample"
-                and row["backend"] == "A" and row["measured_at"] >= run.origin]
-        times = [row["measured_at"] - run.origin for row in rows]
-        ax.plot(times, [row["tcp_connect_ms"] for row in rows], "o--",
-                color="#3a587b", markersize=3, label="TCP bağlantısı")
-        ax.plot(times, [row["http_ttfb_ms"] for row in rows], "o-",
-                color="#ae561d", markersize=3, label="HTTP TTFB")
-        ax.axvline(run.effect("http"), color=muted, linestyle=":", label="Yapay HTTP gecikmesi başlıyor")
-        ax.set(title=f"NetEm tohumu {run.seed}", ylim=(0, None))
-        ax.xaxis.set_major_formatter(tick)
-        ax.yaxis.set_major_formatter(tick)
-    axes[-1, 0].set_xlabel("İstemci başlangıcından sonra geçen süre (sn)")
-    fig.supylabel("Gecikme (ms)")
-    finish(fig, "06-gray-failure", "Gray Failure sırasında A sunucusunun ölçümleri",
-           handles=axes[0, 0].get_legend_handles_labels()[0])
+    if gray:
+        fig, axes = plt.subplots(len(gray), 1, figsize=(9.4, 6.2), sharex=True, sharey=True,
+                                 squeeze=False, layout="constrained")
+        for ax, run in zip(axes.flat, gray):
+            rows = [row for row in run.events if row["event_type"] == "probe_sample"
+                    and row["backend"] == "A" and row["measured_at"] >= run.origin]
+            times = [row["measured_at"] - run.origin for row in rows]
+            ax.plot(times, [row["tcp_connect_ms"] for row in rows], "o--",
+                    color="#3a587b", markersize=3, label="TCP bağlantısı")
+            ax.plot(times, [row["http_ttfb_ms"] for row in rows], "o-",
+                    color="#ae561d", markersize=3, label="HTTP TTFB")
+            ax.axvline(run.effect("http"), color=muted, linestyle=":", label="Yapay HTTP gecikmesi başlıyor")
+            ax.set(title=f"NetEm tohumu {run.seed}" if run.seed is not None else "Tohumsuz koşu", ylim=(0, None))
+            ax.xaxis.set_major_formatter(tick)
+            ax.yaxis.set_major_formatter(tick)
+        axes[-1, 0].set_xlabel("İstemci başlangıcından sonra geçen süre (sn)")
+        fig.supylabel("Gecikme (ms)")
+        finish(fig, "06-gray-failure", "Gray Failure sırasında A sunucusunun ölçümleri",
+               handles=axes[0, 0].get_legend_handles_labels()[0])
 
-    picked = [run for run in runs if run.case in ("jitter", "outage")]
-    backend_colors = {"A": "#536779", "B": "#177167", "C": "#8f5b1e"}
-    fig, axes = plt.subplots(len(seeds), 2, figsize=(10.4, 8), sharex=True, sharey=True,
-                             squeeze=False, layout="constrained")
-    for ax, run in zip(axes.flat, picked):
-        rows = [row for row in run.requests[P6] if row["ttl"] is not None]
-        times = [row["dns_finished_at"] - run.origin for row in rows]
-        # Resolver geri sayımı ile yetkili DNS kararının TTL'si ayrı işaretlenir.
-        ax.step(times, [row["ttl"] for row in rows], where="post", color="#8d9aab", linewidth=.95)
-        for backend, color in backend_colors.items():
-            ends = [(t, row["ttl"]) for t, row in zip(times, rows)
-                    if row["backend"] == backend and row["error"] is None]
-            ax.scatter([t for t, _ in ends], [value for _, value in ends], s=20, color=color)
-        failures = [(t, row["ttl"]) for t, row in zip(times, rows) if row["error"]]
-        ax.scatter([t for t, _ in failures], [value for _, value in failures], s=27, marker="x", color="#a12a45")
-        decisions = [row for row in run.decisions[P6] if row["ttl"] is not None]
-        ax.scatter([row["decision_at"] - run.origin for row in decisions], [row["ttl"] for row in decisions],
-                   marker="D", s=48, facecolors="white", edgecolors=palette[LABELS[P6]], linewidths=1.5, zorder=4)
-        ax.set(title=f"{SCENARIOS[run.case]} · {run.seed}", ylim=(0, 33))
-        ax.xaxis.set_major_formatter(tick)
-        ax.yaxis.set_major_formatter(tick)
-    for ax in axes[-1]:
-        ax.set_xlabel("İstemci başlangıcından sonra geçen süre (sn)")
-    fig.supylabel("DNS yanıtında bildirilen TTL (sn)")
-    key = [Line2D([], [], color="#8d9aab", label="Resolver’da kalan TTL"),
-           Line2D([], [], marker="D", color=palette[LABELS[P6]], markerfacecolor="white",
-                  linestyle="none", label="Yetkili DNS’in seçtiği TTL")]
-    key += [Line2D([], [], color=color, marker="o", linestyle="none", label=f"HTTP · {backend}")
-            for backend, color in backend_colors.items()]
-    key += [Line2D([], [], color="#a12a45", marker="x", linestyle="none", label="HTTP hatası")]
-    finish(fig, "07-p6-secim-ttl", "P6 sunucu seçimi ve TTL · üç tekrar", handles=key)
+    picked = [run for run in runs if run.case in ("jitter", "outage") and P6 in run.requests]
+    if picked:
+        backend_colors = {"A": "#536779", "B": "#177167", "C": "#8f5b1e"}
+        fig, axes = plt.subplots(ceil(len(picked)/2), 2, figsize=(10.4, 8), sharex=True, sharey=True,
+                                 squeeze=False, layout="constrained")
+        for ax, run in zip(axes.flat, picked):
+            rows = [row for row in run.requests[P6] if row["ttl"] is not None]
+            times = [row["dns_finished_at"] - run.origin for row in rows]
+            # Resolver geri sayımı ile yetkili DNS kararının TTL'si ayrı işaretlenir.
+            ax.step(times, [row["ttl"] for row in rows], where="post", color="#8d9aab", linewidth=.95)
+            for backend, color in backend_colors.items():
+                ends = [(t, row["ttl"]) for t, row in zip(times, rows)
+                        if row["backend"] == backend and row["error"] is None]
+                ax.scatter([t for t, _ in ends], [value for _, value in ends], s=20, color=color)
+            failures = [(t, row["ttl"]) for t, row in zip(times, rows) if row["error"]]
+            ax.scatter([t for t, _ in failures], [value for _, value in failures], s=27, marker="x", color="#a12a45")
+            decisions = [row for row in run.decisions[P6] if row["ttl"] is not None]
+            ax.scatter([row["decision_at"] - run.origin for row in decisions], [row["ttl"] for row in decisions],
+                       marker="D", s=48, facecolors="white", edgecolors=palette[LABELS[P6]], linewidths=1.5, zorder=4)
+            ax.set(title=f"{SCENARIOS[run.case]} · {run.seed}", ylim=(0, 33))
+            ax.xaxis.set_major_formatter(tick)
+            ax.yaxis.set_major_formatter(tick)
+        for ax in axes.flat[len(picked):]:
+            ax.set_visible(False)
+        for ax in axes[-1]:
+            ax.set_xlabel("İstemci başlangıcından sonra geçen süre (sn)")
+        fig.supylabel("DNS yanıtında bildirilen TTL (sn)")
+        key = [Line2D([], [], color="#8d9aab", label="Resolver’da kalan TTL"),
+               Line2D([], [], marker="D", color=palette[LABELS[P6]], markerfacecolor="white",
+                      linestyle="none", label="Yetkili DNS’in seçtiği TTL")]
+        key += [Line2D([], [], color=color, marker="o", linestyle="none", label=f"HTTP · {backend}")
+                for backend, color in backend_colors.items()]
+        key += [Line2D([], [], color="#a12a45", marker="x", linestyle="none", label="HTTP hatası")]
+        finish(fig, "07-p6-secim-ttl", "P6 sunucu seçimi ve TTL · üç tekrar", handles=key)
 
-    compared = (FIXED, P4_RULE, "p5-rule.lab.test", "p6-fixed.lab.test", P6)
+    compared = [route for route in (FIXED, P4_RULE, "p5-rule.lab.test", V1_FIXED, P6)
+                if any(r["route"] == route and r["http_p95_ms"] is not None for r in overall)]
     compared_labels = [LABELS[route] for route in compared]
     dns_key, p95_key = "queries_per_100_requests", "http_p95_ms"
-    fig, ax = plt.subplots(figsize=(8.2, 5.3), layout="constrained")
-    for rows, alpha, size in ((repeats, .28, 35), (overall, 1, 104)):
-        data = pd.DataFrame([row for row in rows if row["route"] in compared])
-        sns.scatterplot(data=data, x=dns_key, y=p95_key, hue="label", style="label",
-                        palette=palette, hue_order=compared_labels, markers=route_markers,
-                        legend=False, alpha=alpha, s=size, edgecolor="white", linewidth=.75, ax=ax)
-    # Yakın noktalar için sayısal değerleri lejanta taşı, ölçek sıfırdan başlasın.
-    exact = {r["label"]: r for r in overall}
-    key = [Line2D([], [], color=palette[label], marker=route_markers[label], linestyle="none",
-                  label=f"{label} · {number(exact[label][dns_key])} / {number(exact[label][p95_key])}")
-           for label in compared_labels]
-    ax.set(xlabel="100 istemci isteği başına yetkili sorgu", ylabel="P95 HTTP gecikmesi (ms)",
-           xlim=(0, 27), ylim=(0, delay_limit))
-    ax.xaxis.set_major_formatter(tick)
-    ax.yaxis.set_major_formatter(tick)
-    finish(fig, "08-odunlesim", "DNS sorgu yükü ve istemci gecikmesi",
-           "Büyük işaretler havuzlanmış değerleri gösterir · yetkili sorgu / P95 (ms)", key)
+    if compared:
+        fig, ax = plt.subplots(figsize=(8.2, 5.3), layout="constrained")
+        for rows, alpha, size in ((repeats, .28, 35), (overall, 1, 104)):
+            data = pd.DataFrame([row for row in rows if row["route"] in compared and row[p95_key] is not None])
+            sns.scatterplot(data=data, x=dns_key, y=p95_key, hue="label", style="label",
+                            palette=palette, hue_order=compared_labels, markers=route_markers,
+                            legend=False, alpha=alpha, s=size, edgecolor="white", linewidth=.75, ax=ax)
+        # Yakın noktalar için sayısal değerleri lejanta taşı, ölçek sıfırdan başlasın.
+        exact = {r["label"]: r for r in overall}
+        key = [Line2D([], [], color=palette[label], marker=route_markers[label], linestyle="none",
+                      label=f"{label} · {number(exact[label][dns_key])} / {number(exact[label][p95_key])}")
+               for label in compared_labels]
+        ax.set(xlabel="100 istemci isteği başına yetkili sorgu", ylabel="P95 HTTP gecikmesi (ms)",
+               xlim=(0, 27), ylim=(0, delay_limit))
+        ax.xaxis.set_major_formatter(tick)
+        ax.yaxis.set_major_formatter(tick)
+        finish(fig, "08-odunlesim", "DNS sorgu yükü ve istemci gecikmesi",
+               "Büyük işaretler havuzlanmış değerleri gösterir · yetkili sorgu / P95 (ms)", key)
 
-    heat_routes = [*routes, LONG]
-    matrix = [[by_case.get((case, route), {}).get(p95_key, float("nan")) for route in heat_routes]
-              for case in SCENARIOS]
-    annotations = [[number(value) for value in row] for row in matrix]
-    fig, ax = plt.subplots(figsize=(11.2, 5.3), layout="constrained")
-    sns.heatmap(matrix, annot=annotations, fmt="", linewidths=.55, linecolor="white",
-                cmap=sns.light_palette("#2e6498", as_cmap=True), vmin=0, vmax=300,
-                xticklabels=[LABELS[route] for route in heat_routes], yticklabels=list(SCENARIOS.values()),
-                cbar_kws={"label": "P95 HTTP gecikmesi (ms)"}, ax=ax)
-    # Matplotlib, renk ölçeğini otomatik rasterleştirebilir. SVG için ölçeği de vektör tut.
-    ax.collections[0].colorbar.solids.set_rasterized(False)
-    ax.grid(False)
-    ax.set_xticklabels(ax.get_xticklabels(), rotation=31, ha="right")
-    for label, route in zip(ax.get_xticklabels(), heat_routes):
-        label.set_color(base_colors[route[:2].upper()])
-    for i, case in enumerate(SCENARIOS):
-        for j, route in enumerate(heat_routes):
-            if (case, route) not in by_case:
-                ax.text(j + .5, i + .5, "—", ha="center", va="center", color=muted)
-    finish(fig, "09-p95-isi-haritasi", "Senaryo ve politika bazında P95 HTTP gecikmesi",
-           "— deney kapsamı dışında")
+    heat_routes = list(dict.fromkeys(row["route"] for row in cases))
+    present_cases = [case for case in SCENARIOS if any(r["scenario"] == case for r in cases)]
+    matrix = [[by_case.get((case, route), {}).get(p95_key) for route in heat_routes]
+              for case in present_cases]
+    annotations = [[number(value) if value is not None else "" for value in row] for row in matrix]
+    matrix = [[float("nan") if value is None else value for value in row] for row in matrix]
+    if present_cases and any(row[p95_key] is not None for row in cases):
+        fig, ax = plt.subplots(figsize=(11.2, 5.3), layout="constrained")
+        sns.heatmap(matrix, annot=annotations, fmt="", linewidths=.55, linecolor="white",
+                    cmap=sns.light_palette("#2e6498", as_cmap=True), vmin=0, vmax=300,
+                    xticklabels=[LABELS[route] for route in heat_routes], yticklabels=[SCENARIOS[case] for case in present_cases],
+                    cbar_kws={"label": "P95 HTTP gecikmesi (ms)"}, ax=ax)
+        # Matplotlib, renk ölçeğini otomatik rasterleştirebilir. SVG için ölçeği de vektör tut.
+        ax.collections[0].colorbar.solids.set_rasterized(False)
+        ax.grid(False)
+        ax.set_xticklabels(ax.get_xticklabels(), rotation=31, ha="right")
+        for label, route in zip(ax.get_xticklabels(), heat_routes):
+            label.set_color(BASE_COLORS.get(route[:2].upper(), ink))
+        for i, case in enumerate(present_cases):
+            for j, route in enumerate(heat_routes):
+                if (case, route) not in by_case:
+                    ax.text(j + .5, i + .5, "—", ha="center", va="center", color=muted)
+        finish(fig, "09-p95-isi-haritasi", "Senaryo ve politika bazında P95 HTTP gecikmesi",
+               "— deney kapsamı dışında")
 
     # Kutu ve ECDF için yalnızca gerçek, başarılı istemci sürelerini kullan.
     successful = pd.DataFrame([
         dict(label=LABELS[route], http_ms=row["http_ms"])
-        for run in runs for route in routes for row in run.requests[route]
+        for run in runs for route in routes for row in run.requests.get(route, ())
         if row["error"] is None and row["http_ms"] is not None
     ])
-    fig, ax = plt.subplots(figsize=(8.4, 5.2), layout="constrained")
-    sns.boxplot(data=successful, x="http_ms", y="label", hue="label", order=labels, palette=palette,
-                saturation=1, legend=False, width=.65, linewidth=1,
-                flierprops={"markersize": 2.5, "alpha": .55}, ax=ax)
-    horizontal_points(ax, repeats, "http_median_ms", labels)
-    ax.set(xlim=(0, None), xlabel="HTTP gecikmesi (ms)", ylabel="")
-    ax.xaxis.set_major_formatter(tick)
-    ax.grid(False, axis="y")
-    finish(fig, "10-http-kutu-grafigi", "Başarılı HTTP isteklerinin gecikme dağılımı",
-           "İşaretler tekrar medyanlarını gösterir", seed_key)
-
-    original = ("p1.lab.test", "p2.lab.test", "p3.lab.test", "p4.lab.test", "p5.lab.test", P6)
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.7), sharex=True, sharey=True, layout="constrained")
-    for ax, group, title in zip(axes, (original, compared), ("Ana politikalar", "HTTP TTFB tabanlı TTL stratejileri")):
-        for route in group:
-            label = LABELS[route]
-            values = successful.loc[successful["label"].eq(label), "http_ms"]
-            sns.ecdfplot(x=values, color=palette[label], linestyle=line_styles[label],
-                         linewidth=1.65, label=label, ax=ax)
-        ax.set(title=title, xlabel="HTTP gecikmesi (ms)", ylabel="", xlim=(0, None), ylim=(0, 1.02))
+    if not successful.empty:
+        fig, ax = plt.subplots(figsize=(8.4, 5.2), layout="constrained")
+        sns.boxplot(data=successful, x="http_ms", y="label", hue="label", order=labels, palette=palette,
+                    saturation=1, legend=False, width=.65, linewidth=1,
+                    flierprops={"markersize": 2.5, "alpha": .55}, ax=ax)
+        horizontal_points(ax, repeats, "http_median_ms", labels)
+        ax.set(xlim=(0, None), xlabel="HTTP gecikmesi (ms)", ylabel="")
         ax.xaxis.set_major_formatter(tick)
-        ax.yaxis.set_major_formatter(PercentFormatter(1, decimals=0))
-        ax.legend(loc="lower right", ncols=2, framealpha=.92)
-    fig.supylabel("Başarılı HTTP isteklerinin birikimli oranı")
-    finish(fig, "11-http-ecdf", "HTTP gecikmesinin ampirik birikimli dağılımı")
+        ax.grid(False, axis="y")
+        finish(fig, "10-http-kutu-grafigi", "Başarılı HTTP isteklerinin gecikme dağılımı",
+               "İşaretler tekrar medyanlarını gösterir", seed_key)
+
+        original = ("p1.lab.test", "p2.lab.test", "p3.lab.test", "p4.lab.test", "p5.lab.test", P6)
+        fig, axes = plt.subplots(1, 2, figsize=(11, 4.7), sharex=True, sharey=True, layout="constrained")
+        for ax, group, title in zip(axes, (original, compared), ("Ana politikalar", "HTTP TTFB tabanlı TTL stratejileri")):
+            group = [route for route in group if LABELS[route] in set(successful["label"])]
+            if not group:
+                ax.set_visible(False)
+                continue
+            for route in group:
+                label = LABELS[route]
+                values = successful.loc[successful["label"].eq(label), "http_ms"]
+                sns.ecdfplot(x=values, color=palette[label], linestyle=line_styles[label],
+                             linewidth=1.65, label=label, ax=ax)
+            ax.set(title=title, xlabel="HTTP gecikmesi (ms)", ylabel="", xlim=(0, None), ylim=(0, 1.02))
+            ax.xaxis.set_major_formatter(tick)
+            ax.yaxis.set_major_formatter(PercentFormatter(1, decimals=0))
+            ax.legend(loc="lower right", ncols=2, framealpha=.92)
+        fig.supylabel("Başarılı HTTP isteklerinin birikimli oranı")
+        finish(fig, "11-http-ecdf", "HTTP gecikmesinin ampirik birikimli dağılımı")
 
     pair = (P4_RULE, P6)
     pair_labels = [LABELS[route] for route in pair]
-    scenario_order = list(SCENARIOS.values())
+    paired_cases = [case for case in present_cases
+                    if all(by_case.get((case, route), {}).get(p95_key) is not None for route in pair)]
+    scenario_order = [SCENARIOS[case] for case in paired_cases]
     pair_data = pd.DataFrame([{**row, "case_label": SCENARIOS[row["scenario"]]}
-                              for row in cases if row["route"] in pair])
+                              for row in cases if row["route"] in pair and row["scenario"] in paired_cases])
     pair_repeats = [dict(seed=str(run.seed), case_label=SCENARIOS[run.case], **metrics([run], route))
-                    for run in runs for route in pair]
-    fig, axes = plt.subplots(1, 2, figsize=(11.5, 6.1), sharey=True, layout="constrained")
-    for ax, measure, x_label in (
-        (axes[0], p95_key, "P95 HTTP gecikmesi (ms)"),
-        (axes[1], dns_key, "100 istemci isteği başına yetkili sorgu"),
-    ):
-        sns.barplot(data=pair_data, y="case_label", x=measure, hue="label", order=scenario_order,
-                    hue_order=pair_labels, palette=palette, saturation=1, width=.72,
-                    legend=False, errorbar=None, ax=ax)
-        for bar_group in ax.containers:
-            for bar in bar_group:
-                y = bar.get_y() + bar.get_height() / 2
-                ax.text(.99, y, number(bar.get_width()), transform=ax.get_yaxis_transform(),
-                        va="center", ha="right", fontsize=8)
-        ax.set(xlabel=x_label, ylabel="", xlim=(0, max(pair_data[measure].max(),
-                                                     max(r[measure] for r in pair_repeats)) * 1.19))
-        ax.xaxis.set_major_formatter(tick)
-        ax.grid(False, axis="y")
-        # Eşleşen tohumların P95'i, havuzlanmış sonuçtan ayrı gösterilir.
-        if measure == p95_key:
-            point_rows = [
-                {**row, "position": scenario_order.index(row["case_label"])
-                 + (-.18 if row["route"] == P4_RULE else .18) + .52 * offsets[row["seed"]]}
-                for row in pair_repeats
-            ]
-            sns.scatterplot(data=pd.DataFrame(point_rows), x=measure, y="position", style="seed",
-                            markers=seed_markers, color="white", edgecolor=ink, linewidth=.8,
-                            s=16, legend=False, zorder=4, ax=ax)
-            ax.set(xlabel=x_label, ylabel="")
-    key = [Line2D([], [], color=palette[label], linewidth=6, label=label) for label in pair_labels]
-    finish(fig, "12-p4-kural-p6-karsilastirma", "P4 kural TTL ve P6 ortak seçim",
-           "İşaretler senaryo başına P95 tekrarlarını gösterir", key + seed_key)
+                    for run in runs if run.case in paired_cases for route in pair if route in run.requests]
+    if paired_cases:
+        fig, axes = plt.subplots(1, 2, figsize=(11.5, 6.1), sharey=True, layout="constrained")
+        for ax, measure, x_label in (
+            (axes[0], p95_key, "P95 HTTP gecikmesi (ms)"),
+            (axes[1], dns_key, "100 istemci isteği başına yetkili sorgu"),
+        ):
+            sns.barplot(data=pair_data, y="case_label", x=measure, hue="label", order=scenario_order,
+                        hue_order=pair_labels, palette=palette, saturation=1, width=.72,
+                        legend=False, errorbar=None, ax=ax)
+            for bar_group in ax.containers:
+                for bar in bar_group:
+                    y = bar.get_y() + bar.get_height() / 2
+                    ax.text(.99, y, number(bar.get_width()), transform=ax.get_yaxis_transform(),
+                            va="center", ha="right", fontsize=8)
+            ax.set(xlabel=x_label, ylabel="", xlim=(0, max(pair_data[measure].max(),
+                                                         max((r[measure] for r in pair_repeats if r[measure] is not None), default=0)) * 1.19))
+            ax.xaxis.set_major_formatter(tick)
+            ax.grid(False, axis="y")
+            # Eşleşen tohumların P95'i, havuzlanmış sonuçtan ayrı gösterilir.
+            if measure == p95_key:
+                point_rows = [
+                    {**row, "position": scenario_order.index(row["case_label"])
+                     + (-.18 if row["route"] == P4_RULE else .18) + .52 * offsets[row["seed"]]}
+                    for row in pair_repeats if row[measure] is not None
+                ]
+                sns.scatterplot(data=pd.DataFrame(point_rows), x=measure, y="position", style="seed",
+                                markers=seed_markers, color="white", edgecolor=ink, linewidth=.8,
+                                s=16, legend=False, zorder=4, ax=ax)
+                ax.set(xlabel=x_label, ylabel="")
+        key = [Line2D([], [], color=palette[label], linewidth=6, label=label) for label in pair_labels]
+        finish(fig, "12-p4-kural-p6-karsilastirma", "P4 kural TTL ve P6 ortak seçim",
+               "İşaretler senaryo başına P95 tekrarlarını gösterir", key + seed_key)
 
     categories = (5, 10, 15, 30)
     chosen = Counter()
@@ -752,21 +808,22 @@ def plot(output, runs, overall, cases, ttl, outages):
         if row["route"] == P6 and row["source"] == "authority":
             chosen[row["ttl_s"]] += row["count"]
             per_seed[row["seed"], row["ttl_s"]] += row["count"]
-    fig, ax = plt.subplots(figsize=(7.7, 4.4), layout="constrained")
-    totals = pd.DataFrame([dict(ttl=str(value), count=chosen[value]) for value in categories])
-    sns.barplot(data=totals, x="ttl", y="count", color=palette[LABELS[P6]], saturation=1,
-                errorbar=None, width=.55, ax=ax)
-    ax.bar_label(ax.containers[0], padding=4)
-    point_rows = [dict(position=i + offsets[str(seed)], count=per_seed[seed, value], seed=str(seed))
-                  for i, value in enumerate(categories) for seed in seeds]
-    sns.scatterplot(data=pd.DataFrame(point_rows), x="position", y="count", style="seed",
-                    markers=seed_markers, color="white", edgecolor=ink, linewidth=.8, s=36,
-                    legend=False, clip_on=False, zorder=4, ax=ax)
-    ax.set(xlabel="P6’nın seçtiği TTL (sn)", ylabel="Yetkili DNS yanıtı sayısı", ylim=(0, None))
-    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
-    ax.grid(False, axis="x")
-    finish(fig, "13-p6-ttl-dagilimi", "P6 tarafından seçilen TTL değerleri",
-           "Çubuklar üç tekrarın toplamı · işaretler ayrı NetEm tekrarları", seed_key)
+    if chosen:
+        fig, ax = plt.subplots(figsize=(7.7, 4.4), layout="constrained")
+        totals = pd.DataFrame([dict(ttl=str(value), count=chosen[value]) for value in categories])
+        sns.barplot(data=totals, x="ttl", y="count", color=palette[LABELS[P6]], saturation=1,
+                    errorbar=None, width=.55, ax=ax)
+        ax.bar_label(ax.containers[0], padding=4)
+        point_rows = [dict(position=i + offsets[str(seed)], count=per_seed[seed, value], seed=str(seed))
+                      for i, value in enumerate(categories) for seed in seeds]
+        sns.scatterplot(data=pd.DataFrame(point_rows), x="position", y="count", style="seed",
+                        markers=seed_markers, color="white", edgecolor=ink, linewidth=.8, s=36,
+                        legend=False, clip_on=False, zorder=4, ax=ax)
+        ax.set(xlabel="P6’nın seçtiği TTL (sn)", ylabel="Yetkili DNS yanıtı sayısı", ylim=(0, None))
+        ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+        ax.grid(False, axis="x")
+        finish(fig, "13-p6-ttl-dagilimi", "P6 tarafından seçilen TTL değerleri",
+               "Çubuklar üç tekrarın toplamı · işaretler ayrı NetEm tekrarları", seed_key)
 
 
 def save_figure(output, name, figure, *, bbox_inches=None):
@@ -998,21 +1055,32 @@ def write_followup_report(output, runs, cases, outages, forecasts, sensitivity):
               "politika referans alınmalı. Bir kez yayımlanan TTL mevcut cache kaydından geri alınamaz.", "",
               "Tohumlar dalgalanma profilini etkiler. Eşzamanlı rotalar aynı laboratuvar yükünü paylaşır. "
               "Sonuçlar bu koşuların betimsel karşılaştırmasıdır.", "",
-              "[Arıza grafiği](05-ariza.svg) · [Politika karşılaştırması](takip-karsilastirma.svg) · "
-              "[İstemci aşamaları](istemci-asamalari.csv)"]
+              output_links(output, ("Arıza grafiği", "05-ariza.svg"),
+                           ("Politika karşılaştırması", "takip-karsilastirma.svg"),
+                           ("İstemci aşamaları", "istemci-asamalari.csv"))]
     if forecasts:
         lines.append("[P6 tahmini ve DNS maliyeti](takip-p6-tahmin-ve-duyarlilik.svg) · "
                      "[TTL pencereleri](p6-pencereler.csv)")
-    (output / "RAPOR.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_generated_summary(output, lines)
+
+
+def output_links(output, *items):
+    return " · ".join(f"[{label}]({name})" for label, name in items if (output / name).is_file())
+
+
+def write_generated_summary(output, lines):
+    # Sürüm denetimindeki, elle doğrulanmış RAPOR.md dosyasına dokunma.
+    (output / "OTOMATIK-OZET.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("experiment", type=Path, help="Seed klasörlerini içeren deney dizini")
+    parser.add_argument("experiment", type=Path, help="Çalıştırıcının ürettiği deney dizini")
+    parser.add_argument("--output", type=Path, help="Tablo ve grafik çıktı dizini (varsayılan: deney/analysis)")
     parser.add_argument("--outage-only", action="store_true", help="Yalnız arıza tablosunu ve grafiğini güncelle")
     args = parser.parse_args()
-    output = args.experiment / "analysis"
-    output.mkdir(exist_ok=True)
+    output = args.output or args.experiment / "analysis"
+    output.mkdir(parents=True, exist_ok=True)
     config = yaml.safe_load((args.experiment / "lab.yaml").read_text(encoding="utf-8"))
     if args.outage_only:
         _, runs = load_runs(args.experiment)

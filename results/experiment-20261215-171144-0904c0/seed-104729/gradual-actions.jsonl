@@ -1,0 +1,10 @@
+{"event": "scenario", "name": "gradual", "initial_delays_ms": {"app-a": 10, "app-b": 55, "app-c": 100}, "routes": ["p1.lab.test", "p2.lab.test", "p3.lab.test", "p4.lab.test", "p5.lab.test", "p6.lab.test", "p4-fixed.lab.test", "p4-rule.lab.test", "p5-rule.lab.test", "p6-fixed.lab.test"], "seed": 104729, "interval_s": 1.25, "http_timeout_s": 1.0, "unix_time": 1797354830.701443}
+{"event": "client_started", "unix_time": 1797354845.6349823}
+{"event": "netem", "service": "app-a", "values": [30], "planned_s": 5, "started_s": 5.000883200002136, "unix_time": 1797354850.6355236}
+{"event": "action_completed", "action": "netem", "service": "app-a", "effect_unix_time": 1797354850.9507277, "unix_time": 1797354850.9507344}
+{"event": "netem", "service": "app-a", "values": [60], "planned_s": 9, "started_s": 9.000364100000297, "unix_time": 1797354854.6347222}
+{"event": "action_completed", "action": "netem", "service": "app-a", "effect_unix_time": 1797354854.9350274, "unix_time": 1797354854.935032}
+{"event": "netem", "service": "app-a", "values": [90], "planned_s": 13, "started_s": 13.00024459999986, "unix_time": 1797354858.6343818}
+{"event": "action_completed", "action": "netem", "service": "app-a", "effect_unix_time": 1797354858.8917463, "unix_time": 1797354858.8917499}
+{"event": "netem", "service": "app-a", "values": [120], "planned_s": 17, "started_s": 17.00046509999811, "unix_time": 1797354862.6344063}
+{"event": "action_completed", "action": "netem", "service": "app-a", "effect_unix_time": 1797354862.923032, "unix_time": 1797354862.9230378}

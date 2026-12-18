@@ -1,7 +1,10 @@
 from collections import defaultdict
 import json
 
-from tools.analyze import Run, metrics, outage_rows, predictive_windows
+import pytest
+
+from tools.analyze import (FIXED, Run, load_runs, metrics, outage_rows, plot, predictive_windows,
+                           write_followup_report)
 from tools.dashboard import EventView
 from tools.diagnose_pairs import increments, staleness
 
@@ -82,3 +85,58 @@ def test_diagnostic_skips_missing_probes_and_time_slots_and_handles_zero_varianc
     assert increments(d, rounds, 2, 2) == []
     assert staleness(0, 0, 0, 5) == staleness(4, 0, 0, 30) == 0
     assert staleness(0, 1, 1, 30) > staleness(0, 1, 1, 5) > 0
+
+
+@pytest.fixture
+def unseeded_archive(tmp_path):
+    plan = dict(seeds=None, routes=[FIXED], interval_s=1, scenarios={"stable": [1, [], []], "gray": [1, [], []]})
+    (tmp_path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    requests = [dict(index=i, name=FIXED, started_at=i, dns_finished_at=i+.1, rcode="NOERROR",
+                     ip="127.0.0.1", backend="A", error=None, http_ms=20+i)
+                for i in (1, 2)]
+    records = {
+        "client": [dict(event="client_ready", time=0, unix_time=0), *requests],
+        "authority": [dict(event_type="dns_decision", run_id="local", name=FIXED, decision_at=1.05,
+                           backend="A", ttl=5)],
+        "actions": [dict(seed=None)],
+    }
+    for kind, rows in records.items():
+        (tmp_path / f"stable-{kind}.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return tmp_path
+
+
+def test_unseeded_archive_loads_from_root_and_skips_absent_scenario(unseeded_archive):
+    _, runs = load_runs(unseeded_archive)
+    assert [(run.seed, run.case) for run in runs] == [(None, "stable")]
+    (unseeded_archive / "gray-client.jsonl").touch()
+    with pytest.raises(FileNotFoundError):
+        load_runs(unseeded_archive)
+
+
+def test_partial_archive_plots_only_available_data(unseeded_archive, monkeypatch):
+    pytest.importorskip("seaborn")
+    from matplotlib import pyplot as plt
+
+    _, runs = load_runs(unseeded_archive)
+    summary = metrics(runs, FIXED)
+    figures = set()
+
+    def render(_, name, figure, **kwargs):
+        figure.canvas.draw()
+        figures.add(name)
+        plt.close(figure)
+
+    monkeypatch.setattr("tools.analyze.save_figure", render)
+    plot(unseeded_archive, runs, [summary], [dict(scenario="stable", **summary)], [], [])
+    assert {"01-gecikme", "09-p95-isi-haritasi"} <= figures
+    assert not {"04-ttl-karsilastirma", "05-ariza", "06-gray-failure", "07-p6-secim-ttl",
+                "12-p4-kural-p6-karsilastirma", "13-p6-ttl-dagilimi"} & figures
+
+
+def test_generated_summary_preserves_verified_report(tmp_path):
+    report = tmp_path / "RAPOR.md"
+    report.write_bytes(b"Verified report\r\n")
+    write_followup_report(tmp_path, [], [], [], [], [])
+    assert report.read_bytes() == b"Verified report\r\n"
+    assert (tmp_path / "OTOMATIK-OZET.md").is_file()

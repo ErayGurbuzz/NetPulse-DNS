@@ -1,0 +1,6 @@
+{"event": "scenario", "name": "outage", "initial_delays_ms": {"app-a": 10, "app-b": 55, "app-c": 100}, "routes": ["p1.lab.test", "p2.lab.test", "p3.lab.test", "p4.lab.test", "p5.lab.test", "p6.lab.test", "p4-fixed.lab.test", "p4-rule.lab.test", "p5-rule.lab.test", "p6-fixed.lab.test"], "seed": 130363, "interval_s": 1.25, "http_timeout_s": 1.0, "unix_time": 1797355293.3492768}
+{"event": "client_started", "unix_time": 1797355309.230669}
+{"event": "stop", "service": "app-a", "values": [], "planned_s": 5, "started_s": 5.000220200003241, "unix_time": 1797355314.2306437}
+{"event": "action_completed", "action": "stop", "service": "app-a", "effect_unix_time": 1797355315.554119, "unix_time": 1797355316.5407069}
+{"event": "start", "service": "app-a", "values": [], "planned_s": 16, "started_s": 16.00024690000282, "unix_time": 1797355325.230123}
+{"event": "action_completed", "action": "start", "service": "app-a", "effect_unix_time": 1797355325.486029, "unix_time": 1797355326.547282}
