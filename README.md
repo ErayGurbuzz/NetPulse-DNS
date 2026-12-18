@@ -1,18 +1,38 @@
 # NetPulse-DNS
 
-NetPulse-DNS, HTTP sunucusu seçimini DNS A yanıtları ve resolver önbelleği üzerinden inceleyen bir araştırma prototipidir. Docker laboratuvarındaki A, B ve C sunucularının gecikmesi ve erişilebilirliği düzenli ölçülür. İstemci, DNS yanıtında aldığı IP’ye doğrudan HTTP bağlantısı kurar.
+**Gecikme ve Erişilebilirlik Farkındalıklı DNS Tabanlı Dinamik Sunucu Yönlendirme Sistemi**
+
+NetPulse-DNS, değişen ağ koşullarında istemcilerin uygun sunuculara DNS üzerinden yönlendirilmesini inceleyen deneysel bir araştırma projesidir.
+
+Sunucu gecikmelerindeki değişimler, erişilebilirlik sorunları ve önbelleğe alınmış DNS yanıtlarının güncelliğini kaybetmesi istemci performansını düşürebilir. Bu çalışma, sunucu seçimi ile DNS kayıtlarının önbellekte kalma süresi (TTL) arasındaki ilişkiyi inceler. Docker tabanlı laboratuvarda üç HTTP sunucusunun gecikmesi ve erişilebilirliği düzenli olarak ölçülür. Yönlendirme politikaları kontrollü ağ koşullarında karşılaştırılır.
 
 ## Mimari
 
-```text
-İstemci ── DNS ──► Unbound ── cache miss ──► Yetkili DNS (P1–P6)
-   │                   │                          ▲
-   │                   └─ A kaydı ve TTL          │ Tamamlanmış ölçüm turu
-   │                                              │
-   └────── HTTP ──► A / B / C ◄─ TCP ve HTTP ── Ölçüm servisi
+```mermaid
+flowchart TD
+    client["İstemci"]
+    resolver["Unbound DNS Resolver"]
+    cache["DNS önbelleği"]
+    probe["Ölçüm servisi"]
+    servers["A, B ve C HTTP sunucuları"]
+
+    subgraph authoritative["Yetkili DNS sunucusu"]
+        policies["P1–P6 yönlendirme politikaları"]
+    end
+
+    client -->|DNS A sorgusu| resolver
+    resolver -->|Kaydı ara| cache
+    cache -->|İsabet varsa A kaydı ve kalan TTL| resolver
+    resolver -->|Önbellek kaçırması| authoritative
+    authoritative -->|A kaydı ve TTL| resolver
+    resolver -->|A kaydını TTL ile sakla| cache
+    resolver -->|DNS yanıtı ve kalan TTL| client
+    client -->|Seçilen IP adresine doğrudan HTTP| servers
+    probe -->|TCP ve HTTP TTFB ölçümleri| servers
+    probe -->|Tamamlanmış ölçüm turu| policies
 ```
 
-Yerel Unbound, `lab.test` sorgularını yetkili DNS’e iletir ve önbellekteki TTL’nin kalan süresini bildirir. DNS adları aynı ölçüm turlarını paylaşır ve her adın politika durumu bağımsızdır. Ölçüm servisi üç sunucuyu paralel yoklar, tamamlanmış turları atomik olarak yayımlar ve son sekiz turu tutar. Sağlık durumu `UNKNOWN`, `UP` veya `DOWN` olabilir.
+Unbound, `lab.test` sorgusunu önbellekte geçerli bir kayıt varsa doğrudan yanıtlar. Önbellek kaçırmasında sorguyu yetkili DNS’e iletir. Ölçüm servisi üç sunucuya eş zamanlı sağlık kontrolleri uygular. Her ölçüm turunun sonuçlarını atomik olarak, bir bütün hâlinde paylaşır ve son sekiz turu saklar. DNS adları aynı ölçüm turlarını paylaşır ve her adın politika durumu bağımsızdır. Sunucu sağlığı `UNKNOWN`, `UP` veya `DOWN` olarak izlenir.
 
 - **TCP bağlantı süresi**, ilk bağlantının kurulma süresidir.
 - **HTTP TTFB**, ayrı HTTP bağlantısı kurulduktan sonra `/health` isteğinin gönderilmeye başlanması ile ilk yanıt baytının alınması arasındaki süredir. Sağlık başarısı HTTP 200, geçerli JSON ve beklenen sunucu kimliğini gerektirir.
@@ -24,13 +44,18 @@ Yerel Unbound, `lab.test` sorgularını yetkili DNS’e iletir ve önbellekteki 
 | P3 | Son başarılı TCP bağlantı süresine göre seçim. `p3-ttfb` rotası HTTP TTFB kullanır. |
 | P4 | EWMA ve sabit histerezis. `p4` TCP kullanır. `p4-fixed`, `p4-rule` ve `p4-ttl30` HTTP TTFB kullanır. |
 | P5 | Aynı turdaki HTTP TTFB farklarından tek yönlü CUSUM. `p5` sabit, `p5-rule` kural tabanlı TTL kullanır. |
-| P6-v1 | Mevcut P6 yöntemi. `p6` HTTP TTFB düzey tahmini, belirsizlik, risk ve sorgu maliyetinden sunucu ile TTL’yi birlikte seçer. `p6-fixed` ufku 5 saniyeye sabitler. |
-| P6-v0 | Bileşen karşılaştırması. V1 ile aynı Kalman durumu, risk ve sağlık kurallarını kullanır. Maliyetten yalnız belirsizlik terimini çıkarır. `p6-v0-fixed` ufku 5 saniyeye sabitler. |
+| P6-v1 | Mevcut P6 yöntemi. `p6`, HTTP TTFB düzey tahmini, belirsizlik, risk ve DNS sorgu maliyetine göre sunucuyu ve TTL’yi birlikte seçer. `p6-fixed` TTL değerini 5 saniyeye sabitler. |
+| P6-v0 | Belirsizlik teriminin etkisini ölçen karşılaştırma sürümü. V1 ile aynı Kalman durumunu, risk hesabını ve sağlık kurallarını kullanır. Belirsizlik terimi maliyet hesabından çıkarılır. `p6-v0-fixed` TTL değerini 5 saniyeye sabitler. |
 
 Tablodaki kısa rota adları `.lab.test` ile tamamlanır. **P6-v2** eşzamanlı TTFB farklarıyla çevrimdışı değerlendirildi. Arşivdeki test edilen kararları değiştirmediği için çalışma zamanı politikası olarak eklenmedi.
 
-P4, yeni ölçüme EWMA’da 0,3 ağırlık verir. Uygun bir alternatif mevcut sunucudan %10’dan fazla iyiyse geçiş yapar. P5, geçmiş eşzamanlı farkların ölçeğini kullanarak yeni kazancı standartlaştırır ve birikim eşik değerini geçince aday değiştirir. P6, Kalman düzey filtresinde `R = 4 ms²` kullanır. Süreç gürültüsü `q`, ardışık TTFB örneklerinden kestirilir. Karar maliyeti
-`J = μ + λ√(P + qτ/2) + rτ/2 + c_q/τ` biçimindedir. `P` karar anına taşınmış varyans, `r` ms/sn cinsinden risk, `c_q = 60 ms·sn` ise sorgu yükü katsayısıdır. V1 için `λ=1`, v0 için `λ=0`. Dinamik aday TTL’ler 5, 10, 15 ve 30 saniyedir. Kural tabanlı TTL, art arda dört başarılı ve kararlı ölçümde 30 saniye, diğer durumlarda 5 saniye verir.
+P4, yeni ölçüme EWMA’da 0,3 ağırlık verir. Uygun bir alternatifin EWMA gecikmesi mevcut sunucununkinden %10’dan fazla düşükse geçiş yapar. P5, aynı turda ölçülen gecikme farkını geçmiş farkların ölçeğine göre standartlaştırır. CUSUM birikimi eşiği aştığında sunucu seçimini değiştirir.
+
+P6’nın Kalman filtresinde ölçüm gürültüsü varyansı `R = 4 ms²` olarak ayarlanır. Süreç gürültüsü `q`, ardışık TTFB ölçümlerinden kestirilir. P6, uygun sunucu ve TTL çiftleri için şu maliyeti hesaplar:
+
+`J = μ + λ√(P + qτ/2) + rτ/2 + c_q/τ`
+
+Burada `μ` tahmin edilen TTFB düzeyi, `P` karar anına taşınmış varyans, `τ` aday TTL ve `r` ms/sn cinsinden risk katsayısıdır. DNS sorgu yükü katsayısı `c_q = 60 ms·sn` değerindedir. V1 için `λ = 1`, v0 için `λ = 0`. Dinamik TTL adayları 5, 10, 15 ve 30 saniyedir. Kural tabanlı TTL, art arda dört başarılı ve kararlı ölçümde 30 saniye, diğer durumlarda 5 saniye verir.
 
 ## Kurulum ve demo
 
@@ -53,17 +78,46 @@ Yetkili DNS, ana makinede `127.0.0.1:1053/UDP`, Unbound ise `127.0.0.1:1153` üz
 
 Canlı izleme için `python tools/dashboard.py` komutunu çalıştırıp [127.0.0.1:8088](http://127.0.0.1:8088) adresini açın. Panel, Docker’daki DNS olay kaydını okur. Bir adın yeni kararlarını görmek için o ada sorgu gönderin. Arşiv görüntülemek için `--log <yetkili-kayit.jsonl>` kullanılabilir. Manuel NetEm kontrolü için `tools/netem.ps1` betiğinin `show`, `set` ve `reset` işlemleri vardır.
 
-## Deney arşivleri ve yeniden analiz
+## Deney kapsamı ve sonuçlar
 
-Arşivler koşu planını, DNS/Unbound yapılandırma kopyalarını, istemci ve yetkili DNS JSONL kayıtlarını, müdahale zamanlarını, CSV tablolarını ve grafikleri içerir. Tohumlu kayıtlar `seed-*` altında, tohumsuz kayıtlar doğrudan deney dizinindedir.
+| Doğrulanan ölçüt | Sayı |
+| --- | ---: |
+| Başarılı otomatik test | 101 |
+| Ana deney koşusu | 54 |
+| Ek yük kontrolü | 2 |
+| İstemci isteği | 25.460 |
+| Yetkili DNS kararı | 3.645 |
+| Ham JSONL dosyası | 168 |
+
+Arşivler koşu planını, DNS ve Unbound yapılandırmalarını, istemci ve yetkili DNS kayıtlarını, müdahale zamanlarını, CSV tablolarını ve grafikleri içerir. Rastgelelik tohumu kullanılan deney kayıtları `seed-*` altında saklanır. Diğer kayıtlar doğrudan deney dizinindedir.
 
 | Arşiv | Tasarım | İstemci isteği | Yetkili karar |
 | --- | --- | ---: | ---: |
-| [İlk deney](results/experiment-20261215-171144-0904c0/analysis/RAPOR.md) | 24 koşu, P1–P6 ve TTL stratejileri | 5.220 | 899 |
-| [Takip deneyi](results/experiment-20261217-114208-629934/analysis/RAPOR.md) | 18 uzun koşu, P6 tahmin pencereleri ve farklı arıza fazları | 9.702 | 1.405 |
-| [Nihai deney](results/experiment-20261217-175322-46cce1/analysis/RAPOR.md) | 12 ana koşu ve iki tek-rota kontrolü, P4/P6-v0/P6-v1 | 10.538 | 1.341 |
+| [İlk deney](results/experiment-20261215-171144-0904c0/analysis/RAPOR.md) | 24 koşuda P1–P6 politikaları ve TTL stratejileri | 5.220 | 899 |
+| [Takip deneyi](results/experiment-20261217-114208-629934/analysis/RAPOR.md) | 18 uzun koşuda P6 tahmin pencereleri ve arızanın önbellek süresinin farklı anlarında başlaması | 9.702 | 1.405 |
+| [Nihai deney](results/experiment-20261217-175322-46cce1/analysis/RAPOR.md) | P4, P6-v0 ve P6-v1 için 12 ana koşu. İki ek yük kontrolünün her birinde yalnızca tek yönlendirme politikası çalıştırıldı. | 10.538 | 1.341 |
 
-Dinamik dalgalanma koşulunda P6-v1, eşit 5 saniye TTL altında v0’dan daha düşük P95 verdi. Durağan jitter kontrolünde dinamik v1 daha çok yetkili sorgu üretti ve P95 avantajı göstermedi. Erken arızada yalnız başarılı isteklerin P95’i hataları gizleyebildiği için gecikme, başarısızlık oranı ve 1.000 ms hata cezası içeren birleşik maliyet ayrı raporlandı. Az sayıda tekrar ve ortak Docker ağı, sonuçların genellenmesini sınırlar.
+### Yönlendirme politikalarının performansı
+
+![İlk deneyde P1–P6 politikaları ve varyantları için başarılı HTTP isteklerinin ortalama ve P95 gecikmeleri](results/experiment-20261215-171144-0904c0/analysis/01-gecikme.png)
+
+İlk 24 koşuda başarılı HTTP isteklerinin ortalama ve P95 gecikmeleri karşılaştırılır. İşaretler ayrı NetEm tekrarlarını gösterir.
+
+### TTL, gecikme ve DNS sorgu yükü
+
+![Sabit ve dinamik TTL kullanan seçili rotalar için P95 HTTP gecikmesi ve 100 istemci isteği başına yetkili DNS sorgusu](results/experiment-20261215-171144-0904c0/analysis/08-odunlesim.png)
+
+Sabit 5 saniyelik, kural tabanlı ve P6’nın ortak seçimle belirlediği TTL’ler, 100 istemci isteği başına yetkili DNS sorgusu ve başarılı HTTP isteklerinin P95 gecikmesi üzerinden karşılaştırılır.
+
+### Nihai deneyin Pareto karşılaştırması
+
+![Altı nihai deney senaryosunda yetkili DNS sorgu yükü ile birleşik istemci maliyeti arasındaki Pareto karşılaştırması](results/experiment-20261217-175322-46cce1/analysis/nihai-pareto.png)
+
+Her panel bir senaryoyu gösterir. Yatay eksen 100 istemci isteği başına yetkili DNS sorgusunu, düşey eksen ise başarısız istekleri 1.000 ms ceza ile hesaba katan birleşik istemci maliyetini gösterir. Çarpı işaretleri Pareto sınırındaki yapılandırmaları belirtir.
+
+Dinamik dalgalanma koşulunda, her iki sürüm de 5 saniye TTL kullanırken P6-v1’in P95 gecikmesi v0’dan düşüktü. Durağan jitter kontrolünde dinamik v1 daha çok yetkili sorgu üretti ve P95 gecikmesini düşürmedi. Erken arızada başarılı isteklerin P95’i ile başarısızlık oranı farklı sonuçlar verebildi. Bu yüzden raporlar gecikmeyi, başarısızlık oranını ve birleşik maliyeti ayrı gösterir. Az sayıda tekrar ve ortak Docker ağı, sonuçların genellenmesini sınırlar.
+
+## Arşivleri yeniden analiz etme
 
 Mevcut arşivleri analiz etmek için Docker başlatmak gerekmez. Aşağıdaki komutlar sonuçları ayrı bir dizine yazar. Analiz aracı bulunmayan senaryolara özgü grafikleri atlar ve oluşturduğu özeti `OTOMATIK-OZET.md` adıyla kaydeder.
 
@@ -73,7 +127,7 @@ python tools/analyze.py results/experiment-20261217-114208-629934 --output resul
 python tools/analyze.py results/experiment-20261217-175322-46cce1 --output results/yeniden-analiz/nihai
 ```
 
-Eşzamanlı TTFB farkları, gecikmeli varyans ve varsayımsal P6-v2 kararları için arşiv teşhisi:
+Eşzamanlı TTFB farkları, gecikmeli varyans ve varsayımsal P6-v2 kararları aşağıdaki komutla çevrimdışı incelenebilir.
 
 ```powershell
 python -m tools.diagnose_pairs results/experiment-20261215-171144-0904c0 `
@@ -82,7 +136,7 @@ python -m tools.diagnose_pairs results/experiment-20261215-171144-0904c0 `
 
 [P6-v2 teşhis raporu](results/experiment-20261217-175322-46cce1/diagnosis/RAPOR.md), çevrimdışı karşılaştırmanın kapsamını ve sınırlarını açıklar.
 
-### Yeni bir deney koşusu
+## Deneyleri yeniden çalıştırma
 
 Docker imajları hazır ve mevcut yapay gecikme kuralları temizken aşağıdaki profiller kullanılabilir. Çalıştırıcı her koşu için yeni politika durumu ve resolver önbelleğiyle başlar. Kayıtları zaman damgalı yeni bir `results/experiment-*` dizinine yazar.
 

@@ -672,7 +672,8 @@ def plot(output, runs, overall, cases, ttl, outages):
         key += [Line2D([], [], color=color, marker="o", linestyle="none", label=f"HTTP · {backend}")
                 for backend, color in backend_colors.items()]
         key += [Line2D([], [], color="#a12a45", marker="x", linestyle="none", label="HTTP hatası")]
-        finish(fig, "07-p6-secim-ttl", "P6 sunucu seçimi ve TTL · üç tekrar", handles=key)
+        finish(fig, "07-p6-secim-ttl", "P6 sunucu seçimi ve TTL · üç tekrar",
+               note="HTTP sonuçları, ilgili DNS yanıtının tamamlandığı anda işaretlenir.", handles=key)
 
     compared = [route for route in (FIXED, P4_RULE, "p5-rule.lab.test", V1_FIXED, P6)
                 if any(r["route"] == route and r["http_p95_ms"] is not None for r in overall)]
@@ -927,6 +928,8 @@ def followup_report(output, runs, cases, outages, forecasts, sensitivity):
         sns.barplot(data=data, y="scenario", x=field, hue="label", palette=policy_palette(),
                     errorbar=None, ax=ax, legend=ax is axes[0])
         ax.set(xlabel=label, ylabel="", xlim=(0, None))
+    # Lejant başlığını gizlerken özgün çizim yerleşimini koru.
+    axes[0].get_legend().set_title(" ")
     save_figure(output, "takip-karsilastirma", fig)
 
     if forecasts:

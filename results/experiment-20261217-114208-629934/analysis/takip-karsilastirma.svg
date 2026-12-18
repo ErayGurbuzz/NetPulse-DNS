@@ -1305,7 +1305,6 @@ z
 " style="fill: #ffffff; opacity: 0.8; stroke: #cccccc; stroke-linejoin: miter"/>
     </g>
     <g id="text_14">
-     <!-- label -->
      <g style="fill: #262626" transform="translate(294.383361 21.636568) scale(0.12 -0.12)">
       <defs>
        <path id="ArialMT-45" d="M 941 0
@@ -1335,11 +1334,6 @@ Q 934 2291 934 1684
 z
 " transform="scale(0.015625)"/>
       </defs>
-      <use xlink:href="#ArialMT-4f"/>
-      <use xlink:href="#ArialMT-44" transform="translate(22.21875 0)"/>
-      <use xlink:href="#ArialMT-45" transform="translate(77.828125 0)"/>
-      <use xlink:href="#ArialMT-48" transform="translate(133.4375 0)"/>
-      <use xlink:href="#ArialMT-4f" transform="translate(189.046875 0)"/>
      </g>
     </g>
     <g id="patch_29">

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
   "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
-<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="757.19952pt" height="582.89976pt" viewBox="0 0 757.19952 582.89976" xmlns="http://www.w3.org/2000/svg" version="1.1">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="757.19952pt" height="603.89976pt" viewBox="0 0 757.19952 603.89976" xmlns="http://www.w3.org/2000/svg" version="1.1">
  <metadata>
   <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
    <cc:Work>
@@ -1696,4 +1696,8 @@ L 3 3
    <rect x="401.820719" y="369.701403" width="348.178801" height="137.52545"/>
   </clipPath>
  </defs>
+ <g id="http-dns-reference">
+  <rect x="0" y="582.89976" width="757.19952" height="21" fill="#ffffff"/>
+  <text x="378.59976" y="593.89976" text-anchor="middle" fill="#243447" font-family="DejaVu Sans, sans-serif" font-size="10">HTTP sonuçları, ilgili DNS yanıtının tamamlandığı anda işaretlenir.</text>
+ </g>
 </svg>
